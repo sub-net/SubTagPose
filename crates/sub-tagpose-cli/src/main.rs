@@ -62,6 +62,10 @@ fn cmd_detect(args: &[String]) -> Result<(), String> {
     let mut synthetic = false;
     let mut decimate = 2u8;
     let mut tag_size_mm = 150.0_f32;
+    let mut fx: Option<f64> = None;
+    let mut fy: Option<f64> = None;
+    let mut cx: Option<f64> = None;
+    let mut cy: Option<f64> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -90,11 +94,48 @@ fn cmd_detect(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "bad --tag-size-mm")?;
             }
+            "--fx" => {
+                i += 1;
+                fx = Some(
+                    args.get(i)
+                        .ok_or("missing --fx value")?
+                        .parse()
+                        .map_err(|_| "bad --fx")?,
+                );
+            }
+            "--fy" => {
+                i += 1;
+                fy = Some(
+                    args.get(i)
+                        .ok_or("missing --fy value")?
+                        .parse()
+                        .map_err(|_| "bad --fy")?,
+                );
+            }
+            "--cx" => {
+                i += 1;
+                cx = Some(
+                    args.get(i)
+                        .ok_or("missing --cx value")?
+                        .parse()
+                        .map_err(|_| "bad --cx")?,
+                );
+            }
+            "--cy" => {
+                i += 1;
+                cy = Some(
+                    args.get(i)
+                        .ok_or("missing --cy value")?
+                        .parse()
+                        .map_err(|_| "bad --cy")?,
+                );
+            }
             other => return Err(format!("unknown detect arg: {other}")),
         }
         i += 1;
     }
 
+    let synthetic_frame = synthetic || input.is_none();
     let (w, h, gray) = match (synthetic, input) {
         (true, _) | (_, None) => {
             let (w, h) = (1920u32, 1080u32);
@@ -131,25 +172,44 @@ fn cmd_detect(args: &[String]) -> Result<(), String> {
     }
 
     if let Some(out_path) = output {
-        let intr = CameraIntrinsics {
-            fx: 1200.0,
-            fy: 1200.0,
-            cx: f64::from(w) * 0.5,
-            cy: f64::from(h) * 0.5,
-            width: w,
-            height: h,
+        let calib = match (fx, fy, cx, cy) {
+            (Some(fx), Some(fy), Some(cx), Some(cy)) => Some(CameraIntrinsics {
+                fx,
+                fy,
+                cx,
+                cy,
+                width: w,
+                height: h,
+            }),
+            (None, None, None, None) if synthetic_frame => Some(CameraIntrinsics {
+                // Documented synthetic camera for `--synthetic` frames only.
+                fx: 1200.0,
+                fy: 1200.0,
+                cx: f64::from(w) * 0.5,
+                cy: f64::from(h) * 0.5,
+                width: w,
+                height: h,
+            }),
+            (None, None, None, None) => None,
+            _ => return Err("real-image pose export requires --fx --fy --cx --cy together".into()),
         };
-        let mut poses = Vec::with_capacity(found.len());
-        for d in &found {
-            let p = solve_planar_pose(&d.corners_px, f64::from(tag_size_mm) * 1e-3, &intr)
-                .map_err(|e| e.to_string())?;
-            poses.push(WirePose {
-                pose: p.pose,
-                reproj_rmse_px: p.reproj_rmse_px,
-                pose_error_ratio: p.pose_error_ratio,
-                ambiguous: p.ambiguous,
-            });
-        }
+        let poses = if let Some(intr) = calib {
+            let mut poses = Vec::with_capacity(found.len());
+            for d in &found {
+                let p = solve_planar_pose(&d.corners_px, f64::from(tag_size_mm) * 1e-3, &intr)
+                    .map_err(|e| e.to_string())?;
+                poses.push(WirePose {
+                    pose: p.pose,
+                    reproj_rmse_px: p.reproj_rmse_px,
+                    pose_error_ratio: p.pose_error_ratio,
+                    ambiguous: p.ambiguous,
+                });
+            }
+            Some(poses)
+        } else {
+            println!("no camera calibration supplied; writing detections without poses");
+            None
+        };
         let bundle = TagBundle {
             family: TagFamily::Tag36h11,
             bits_corrected: 2,
@@ -159,7 +219,7 @@ fn cmd_detect(args: &[String]) -> Result<(), String> {
             tag_size_mm,
             sorted_by_id: true,
             detections: found,
-            poses: Some(poses),
+            poses,
             covariances: None,
             alignment: None,
         };

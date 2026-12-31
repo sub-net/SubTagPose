@@ -25,6 +25,8 @@ pub enum TagError {
     DegenerateGeometry,
     /// Solver failed to converge to a finite positive-depth pose.
     PoseConvergenceFailed,
+    /// Lie-flow particle count, step count, or numeric parameter is invalid.
+    InvalidLieFlow,
     /// `TGP1` buffer magic bytes did not match `*b"TGP1"`.
     InvalidMagic,
     /// Unsupported `TGP1` format version.
@@ -54,6 +56,7 @@ impl fmt::Display for TagError {
             Self::InvalidTagSize => write!(f, "invalid tag size"),
             Self::DegenerateGeometry => write!(f, "degenerate quad geometry"),
             Self::PoseConvergenceFailed => write!(f, "planar pose solver failed to converge"),
+            Self::InvalidLieFlow => write!(f, "invalid Lie-flow sampler configuration"),
             Self::InvalidMagic => write!(f, "invalid TGP1 magic"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported TGP1 version {v}"),
             Self::NonZeroReserved => write!(f, "nonzero TGP1 reserved field"),
@@ -83,6 +86,8 @@ pub enum AlignError {
     SingularSystem,
     /// Invalid configuration parameter (non-finite or non-positive Huber delta or prior sigma).
     InvalidConfig,
+    /// Correspondence coordinate is non-finite or weight is NaN or negative.
+    InvalidSample,
 }
 
 impl fmt::Display for AlignError {
@@ -94,6 +99,7 @@ impl fmt::Display for AlignError {
             }
             Self::SingularSystem => write!(f, "singular normal equations"),
             Self::InvalidConfig => write!(f, "invalid alignment configuration"),
+            Self::InvalidSample => write!(f, "invalid alignment correspondence"),
         }
     }
 }

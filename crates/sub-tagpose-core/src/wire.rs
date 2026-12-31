@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 
 use crate::crc32c::crc32c;
 use crate::error::TagError;
+use crate::tag36h11_codes::TAG36H11_COUNT;
 use crate::types::{AlignmentRecord, Detection, Se3, TagBundle, TagFamily, WirePose};
 
 pub const TGP1_MAGIC: [u8; 4] = *b"TGP1";
@@ -64,6 +65,45 @@ fn read_f32(b: &[u8], off: usize) -> Result<f32, TagError> {
         return Err(TagError::MalformedPayload);
     }
     Ok(v)
+}
+
+fn unit_quat(q: [f32; 4]) -> bool {
+    let n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    n2.is_finite() && (n2 - 1.0).abs() <= 1.0e-3
+}
+
+fn valid_tag_id(family: TagFamily, id: u16) -> bool {
+    match family {
+        TagFamily::Tag36h11 => usize::from(id) < TAG36H11_COUNT,
+        _ => true,
+    }
+}
+
+fn validate_detection_record(
+    family: TagFamily,
+    bits_corrected: u8,
+    bundle_has_poses: bool,
+    id: u16,
+    hamming: u8,
+    det_flags: u8,
+) -> Result<(), TagError> {
+    if !valid_tag_id(family, id) {
+        return Err(TagError::MalformedPayload);
+    }
+    if hamming > bits_corrected || hamming > 3 {
+        return Err(TagError::MalformedPayload);
+    }
+    if det_flags & !(DET_FLAG_HAS_POSE | DET_FLAG_AMBIGUOUS) != 0 {
+        return Err(TagError::MalformedPayload);
+    }
+    let has_pose = det_flags & DET_FLAG_HAS_POSE != 0;
+    if has_pose != bundle_has_poses {
+        return Err(TagError::MalformedPayload);
+    }
+    if det_flags & DET_FLAG_AMBIGUOUS != 0 && !has_pose {
+        return Err(TagError::MalformedPayload);
+    }
+    Ok(())
 }
 
 fn expected_payload_len(tag_count: usize, flags: u8) -> Result<usize, TagError> {
@@ -141,6 +181,13 @@ pub fn encode_tgp1(bundle: &TagBundle) -> Result<Vec<u8>, TagError> {
     let payload_len = expected_payload_len(tag_count, flags)?;
     let mut payload = Vec::with_capacity(payload_len);
 
+    if bundle.sorted_by_id {
+        for pair in bundle.detections.windows(2) {
+            if pair[0].id > pair[1].id {
+                return Err(TagError::MalformedPayload);
+            }
+        }
+    }
     for (i, d) in bundle.detections.iter().enumerate() {
         if !d.decision_margin.is_finite() {
             return Err(TagError::MalformedPayload);
@@ -152,6 +199,14 @@ pub fn encode_tgp1(bundle: &TagBundle) -> Result<Vec<u8>, TagError> {
                 det_flags |= DET_FLAG_AMBIGUOUS;
             }
         }
+        validate_detection_record(
+            bundle.family,
+            bundle.bits_corrected,
+            bundle.poses.is_some(),
+            d.id,
+            d.hamming,
+            det_flags,
+        )?;
         push_u16(&mut payload, d.id);
         payload.push(d.hamming);
         payload.push(det_flags);
@@ -172,6 +227,9 @@ pub fn encode_tgp1(bundle: &TagBundle) -> Result<Vec<u8>, TagError> {
                     return Err(TagError::MalformedPayload);
                 }
                 push_f32(&mut payload, v);
+            }
+            if !unit_quat(p.pose.q_xyzw) {
+                return Err(TagError::MalformedPayload);
             }
             for &v in &p.pose.q_xyzw {
                 if !v.is_finite() {
@@ -204,6 +262,9 @@ pub fn encode_tgp1(bundle: &TagBundle) -> Result<Vec<u8>, TagError> {
                 return Err(TagError::MalformedPayload);
             }
             push_f32(&mut payload, v);
+        }
+        if !unit_quat(a.transform.q_xyzw) {
+            return Err(TagError::MalformedPayload);
         }
         for &v in &a.transform.q_xyzw {
             if !v.is_finite() {
@@ -314,6 +375,14 @@ pub fn decode_tgp1(bytes: &[u8]) -> Result<TagBundle, TagError> {
         let id = read_u16(payload, off);
         let hamming = payload[off + 2];
         let det_flags = payload[off + 3];
+        validate_detection_record(
+            family,
+            bits_corrected,
+            flags & FLAG_HAS_POSES != 0,
+            id,
+            hamming,
+            det_flags,
+        )?;
         let decision_margin = read_f32(payload, off + 4)?;
         let mut corners_px = [[0.0_f32; 2]; 4];
         for (ci, corner) in corners_px.iter_mut().enumerate() {
@@ -330,6 +399,13 @@ pub fn decode_tgp1(bytes: &[u8]) -> Result<TagBundle, TagError> {
         });
         off += DET_RECORD_BYTES;
     }
+    if flags & FLAG_SORTED_BY_ID != 0 {
+        for pair in detections.windows(2) {
+            if pair[0].id > pair[1].id {
+                return Err(TagError::MalformedPayload);
+            }
+        }
+    }
 
     let poses = if flags & FLAG_HAS_POSES != 0 {
         let mut list = Vec::with_capacity(n);
@@ -345,6 +421,9 @@ pub fn decode_tgp1(bytes: &[u8]) -> Result<TagBundle, TagError> {
                 read_f32(payload, off + 20)?,
                 read_f32(payload, off + 24)?,
             ];
+            if !unit_quat(q_xyzw) {
+                return Err(TagError::MalformedPayload);
+            }
             let reproj_rmse_px = read_f32(payload, off + 28)?;
             let pose_error_ratio = read_f32(payload, off + 32)?;
             list.push(WirePose {
@@ -387,6 +466,9 @@ pub fn decode_tgp1(bytes: &[u8]) -> Result<TagBundle, TagError> {
             read_f32(payload, off + 20)?,
             read_f32(payload, off + 24)?,
         ];
+        if !unit_quat(q_xyzw) {
+            return Err(TagError::MalformedPayload);
+        }
         let rms_mm = read_f32(payload, off + 28)?;
         let inlier_count = read_u16(payload, off + 32);
         let rank = payload[off + 34];

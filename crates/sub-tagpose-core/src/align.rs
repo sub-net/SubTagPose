@@ -7,7 +7,8 @@ use libm::{cos, sin, sqrt};
 use crate::error::AlignError;
 use crate::linalg::{
     add3, constraint_rank, dot3, invert_6x6, mat3_from_quat, mat3_mul, mat3_mul_vec,
-    orthonormalize_so3, quat_from_mat3, so3_exp, solve_linear, sub3, wrap_angle,
+    mat3_transpose, orthonormalize_so3, quat_from_mat3, so3_exp, so3_log, solve_linear, sub3,
+    wrap_angle,
 };
 use crate::types::{
     AlignConfig, AlignmentFit, PlanarCorrespondence, PlanarFit, PoseCorrespondence, Se2, Se3,
@@ -38,6 +39,25 @@ fn validate_config(cfg: &AlignConfig) -> Result<(), AlignError> {
     Ok(())
 }
 
+fn finite2(p: [f32; 2]) -> bool {
+    p[0].is_finite() && p[1].is_finite()
+}
+
+fn finite3(p: [f32; 3]) -> bool {
+    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
+}
+
+fn validate_weight(weight: f32) -> Result<f64, AlignError> {
+    if !weight.is_finite() || weight < 0.0 {
+        return Err(AlignError::InvalidSample);
+    }
+    Ok(f64::from(weight))
+}
+
+fn saturate_inliers(n: usize) -> u16 {
+    n.min(u16::MAX as usize) as u16
+}
+
 /// Solve planar 3-DoF `(dx, dz, dyaw)` Huber IRLS alignment from point and wall-normal matches.
 pub fn align_se2_huber(
     correspondences: &[PlanarCorrespondence],
@@ -47,6 +67,9 @@ pub fn align_se2_huber(
     validate_config(cfg)?;
     if correspondences.is_empty() {
         return Err(AlignError::NoSamples);
+    }
+    if !finite2(rough.offset_m) || !rough.yaw_rad.is_finite() {
+        return Err(AlignError::InvalidSample);
     }
     let delta = f64::from(cfg.huber_delta_m);
     let wp = 1.0 / (f64::from(cfg.prior_sigma_m) * f64::from(cfg.prior_sigma_m));
@@ -79,13 +102,20 @@ pub fn align_se2_huber(
                     plan_m,
                     weight,
                 } => {
+                    if !finite2(world_m) || !finite2(plan_m) {
+                        return Err(AlignError::InvalidSample);
+                    }
+                    let base_w = validate_weight(weight)?;
+                    if base_w == 0.0 {
+                        continue;
+                    }
                     let wm = [f64::from(world_m[0]), f64::from(world_m[1])];
                     let pm = [f64::from(plan_m[0]), f64::from(plan_m[1])];
                     let q = map_pt(theta, wm);
                     let ex = q[0] - pm[0];
                     let ey = q[1] - pm[1];
                     let r = sqrt(ex * ex + ey * ey);
-                    let w = f64::from(weight.max(0.0)) * huber_weight(r, delta);
+                    let w = base_w * huber_weight(r, delta);
                     let yaw = f64::from(rough.yaw_rad) + theta[2];
                     let c = cos(yaw);
                     let s = sin(yaw);
@@ -102,12 +132,19 @@ pub fn align_se2_huber(
                     normal,
                     weight,
                 } => {
+                    if !finite2(world_m) || !finite2(anchor_m) || !finite2(normal) {
+                        return Err(AlignError::InvalidSample);
+                    }
+                    let base_w = validate_weight(weight)?;
+                    if base_w == 0.0 {
+                        continue;
+                    }
                     let wm = [f64::from(world_m[0]), f64::from(world_m[1])];
                     let am = [f64::from(anchor_m[0]), f64::from(anchor_m[1])];
                     let nm = [f64::from(normal[0]), f64::from(normal[1])];
                     let q = map_pt(theta, wm);
                     let e = nm[0] * (q[0] - am[0]) + nm[1] * (q[1] - am[1]);
-                    let w = f64::from(weight.max(0.0)) * huber_weight(e.abs(), delta);
+                    let w = base_w * huber_weight(e.abs(), delta);
                     let yaw = f64::from(rough.yaw_rad) + theta[2];
                     let c = cos(yaw);
                     let s = sin(yaw);
@@ -146,7 +183,16 @@ pub fn align_se2_huber(
 
     let mut outliers = Vec::new();
     let mut sum2 = 0.0;
+    let mut active = 0usize;
     for (idx, corr) in correspondences.iter().enumerate() {
+        let weight = match *corr {
+            PlanarCorrespondence::Point { weight, .. }
+            | PlanarCorrespondence::Line { weight, .. } => weight,
+        };
+        if weight == 0.0 {
+            continue;
+        }
+        active += 1;
         let r = match *corr {
             PlanarCorrespondence::Point {
                 world_m, plan_m, ..
@@ -173,9 +219,12 @@ pub fn align_se2_huber(
         }
         sum2 += r * r;
     }
+    if active == 0 {
+        return Err(AlignError::NoSamples);
+    }
 
-    let inlier_count = correspondences.len().saturating_sub(outliers.len()) as u16;
-    let rms_mm = (sqrt(sum2 / correspondences.len() as f64) * 1e3) as f32;
+    let inlier_count = saturate_inliers(active.saturating_sub(outliers.len()));
+    let rms_mm = (sqrt(sum2 / active as f64) * 1e3) as f32;
     let transform = Se2 {
         offset_m: [
             rough.offset_m[0] + theta[0] as f32,
@@ -215,21 +264,31 @@ pub fn align_se3_huber(
     if correspondences.is_empty() {
         return Err(AlignError::NoSamples);
     }
+    if !finite3(rough.t_m)
+        || !rough.q_xyzw[0].is_finite()
+        || !rough.q_xyzw[1].is_finite()
+        || !rough.q_xyzw[2].is_finite()
+        || !rough.q_xyzw[3].is_finite()
+    {
+        return Err(AlignError::InvalidSample);
+    }
     let delta = f64::from(cfg.huber_delta_m);
     let wt = 1.0 / (f64::from(cfg.prior_sigma_m) * f64::from(cfg.prior_sigma_m));
     let wr = 1.0 / (f64::from(cfg.prior_sigma_rad) * f64::from(cfg.prior_sigma_rad));
 
-    let mut r = orthonormalize_so3(&mat3_from_quat([
+    let r_rough = orthonormalize_so3(&mat3_from_quat([
         f64::from(rough.q_xyzw[0]),
         f64::from(rough.q_xyzw[1]),
         f64::from(rough.q_xyzw[2]),
         f64::from(rough.q_xyzw[3]),
     ]));
-    let mut t = [
+    let t_rough = [
         f64::from(rough.t_m[0]),
         f64::from(rough.t_m[1]),
         f64::from(rough.t_m[2]),
     ];
+    let mut r = r_rough;
+    let mut t = t_rough;
 
     let mut rank_rows: Vec<[f64; 6]> = Vec::new();
     let mut iters = 0u8;
@@ -241,6 +300,13 @@ pub fn align_se3_huber(
         rank_rows.clear();
 
         for corr in correspondences {
+            if !finite3(corr.src_m) || !finite3(corr.dst_m) {
+                return Err(AlignError::InvalidSample);
+            }
+            let base_w = validate_weight(corr.weight)?;
+            if base_w == 0.0 {
+                continue;
+            }
             let p_src = [
                 f64::from(corr.src_m[0]),
                 f64::from(corr.src_m[1]),
@@ -254,7 +320,7 @@ pub fn align_se3_huber(
             let rp = mat3_mul_vec(&r, p_src);
             let e = sub3(add3(rp, t), p_dst);
             let en = sqrt(dot3(e, e));
-            let w = f64::from(corr.weight.max(0.0)) * huber_weight(en, delta);
+            let w = base_w * huber_weight(en, delta);
             // Left perturbation: (I + [dw]_x) rp + t + dt => dE/dt = I, dE/dw = -[rp]_x.
             let rows = [
                 [1.0, 0.0, 0.0, 0.0, rp[2], -rp[1]],
@@ -271,9 +337,13 @@ pub fn align_se3_huber(
                 }
             }
         }
+        // Weak restoring prior toward `rough` (Hessian damping plus RHS).
+        let w_err = so3_log(&mat3_mul(&r, &mat3_transpose(&r_rough)));
         for a in 0..3 {
             h[a][a] += wt;
             h[a + 3][a + 3] += wr;
+            b[a] -= wt * (t[a] - t_rough[a]);
+            b[a + 3] -= wr * w_err[a];
         }
         let step = solve_linear(h, b, 1e-12).ok_or(AlignError::SingularSystem)?;
         t = add3(t, [step[0], step[1], step[2]]);
@@ -291,7 +361,12 @@ pub fn align_se3_huber(
 
     let mut outliers = Vec::new();
     let mut sum2 = 0.0;
+    let mut active = 0usize;
     for (idx, corr) in correspondences.iter().enumerate() {
+        if corr.weight == 0.0 {
+            continue;
+        }
+        active += 1;
         let p_src = [
             f64::from(corr.src_m[0]),
             f64::from(corr.src_m[1]),
@@ -309,9 +384,12 @@ pub fn align_se3_huber(
         }
         sum2 += d * d;
     }
+    if active == 0 {
+        return Err(AlignError::NoSamples);
+    }
 
-    let inlier_count = correspondences.len().saturating_sub(outliers.len()) as u16;
-    let rms_mm = (sqrt(sum2 / correspondences.len() as f64) * 1e3) as f32;
+    let inlier_count = saturate_inliers(active.saturating_sub(outliers.len()));
+    let rms_mm = (sqrt(sum2 / active as f64) * 1e3) as f32;
     let q = quat_from_mat3(&r);
     Ok(AlignmentFit {
         transform: Se3 {
@@ -352,8 +430,24 @@ impl SplitCifState {
         omega: f64,
         chi2_gate: f64,
     ) -> Result<bool, AlignError> {
+        if !omega.is_finite() || !chi2_gate.is_finite() || chi2_gate <= 0.0 {
+            return Err(AlignError::InvalidConfig);
+        }
+        for v in z {
+            if !v.is_finite() {
+                return Err(AlignError::InvalidSample);
+            }
+        }
+        for row in r_meas {
+            for v in row {
+                if !v.is_finite() {
+                    return Err(AlignError::InvalidSample);
+                }
+            }
+        }
         let w = omega.clamp(0.05, 0.95);
         let mut p1 = [[0.0_f64; 6]; 6];
+        let p1_indep = self.cov_indep;
         for i in 0..6 {
             for j in 0..6 {
                 p1[i][j] = self.cov_corr[i][j] / w + self.cov_indep[i][j];
@@ -400,23 +494,39 @@ impl SplitCifState {
             }
             self.state[i] += delta;
         }
-        // P_total = (I - K) * P1, split conservatively into independent and correlated parts.
+        // P_total = (I - K) * P1. Propagate the independent component through the
+        // same linear map. The remainder stays correlated. This does not invent a
+        // 50/50 split.
+        let mut ik = [[0.0_f64; 6]; 6];
+        for i in 0..6 {
+            for m in 0..6 {
+                ik[i][m] = (if i == m { 1.0 } else { 0.0 }) - k[i][m];
+            }
+        }
         let mut p_new = [[0.0_f64; 6]; 6];
+        let mut pi_new = [[0.0_f64; 6]; 6];
         for i in 0..6 {
             for j in 0..6 {
                 let mut acc = 0.0;
+                let mut acc_i = 0.0;
                 for m in 0..6 {
-                    let ik = (if i == m { 1.0 } else { 0.0 }) - k[i][m];
-                    acc += ik * p1[m][j];
+                    acc += ik[i][m] * p1[m][j];
+                    let mut inner = 0.0;
+                    for n in 0..6 {
+                        inner += p1_indep[m][n] * ik[j][n];
+                    }
+                    acc_i += ik[i][m] * inner;
                 }
                 p_new[i][j] = acc;
+                pi_new[i][j] = acc_i;
             }
         }
         for i in 0..6 {
             for j in 0..6 {
-                let sym = 0.5 * (p_new[i][j] + p_new[j][i]);
-                self.cov_corr[i][j] = sym * 0.5;
-                self.cov_indep[i][j] = sym * 0.5;
+                let pi = 0.5 * (pi_new[i][j] + pi_new[j][i]);
+                let pt = 0.5 * (p_new[i][j] + p_new[j][i]);
+                self.cov_indep[i][j] = pi;
+                self.cov_corr[i][j] = pt - pi;
             }
         }
         Ok(true)

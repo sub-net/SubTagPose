@@ -23,7 +23,9 @@ pub use align::{align_se2_huber, align_se3_huber};
 pub use crc32c::{crc32c, crc32c_update};
 pub use detector::{detect_batch, render_tag36h11, Detector, MAX_BITS_CORRECTED, MAX_IMAGE_DIM};
 pub use error::{AlignError, TagError};
-pub use pnp::{sample_lie_flow_pnp, solve_planar_pose, tag_object_corners};
+pub use pnp::{
+    sample_lie_flow_pnp, solve_planar_pose, tag_object_corners, MAX_LIE_PARTICLES, MAX_LIE_STEPS,
+};
 pub use types::{
     AlignConfig, AlignmentFit, AlignmentRecord, CameraIntrinsics, DetectConfig, Detection,
     LieFlowConfig, PlanarCorrespondence, PlanarFit, PoseCorrespondence, PoseEstimate, PoseParticle,

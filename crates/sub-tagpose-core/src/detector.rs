@@ -24,7 +24,8 @@ use crate::types::{DetectConfig, Detection, TagFamily};
 /// Maximum supported image dimension in pixels per axis.
 pub const MAX_IMAGE_DIM: u32 = 16_384;
 /// Hard bound on connected-component label slots.
-pub const MAX_LABELS: usize = 8_388_608;
+/// Covers every frame that `MAX_IMAGE_DIM` admits, including 4096×2160 at `decimate=1`.
+pub const MAX_LABELS: usize = (MAX_IMAGE_DIM as usize) * (MAX_IMAGE_DIM as usize);
 /// Maximum allowed Hamming bit corrections.
 pub const MAX_BITS_CORRECTED: u8 = 3;
 
@@ -1026,9 +1027,13 @@ pub fn render_tag36h11(
     if black_side_px < 8 {
         return Err(TagError::InvalidDimensions);
     }
+    if width == 0 || height == 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+        return Err(TagError::InvalidDimensions);
+    }
     let w = width as usize;
     let h = height as usize;
-    if canvas.len() != w * h {
+    let expected = w.checked_mul(h).ok_or(TagError::InvalidDimensions)?;
+    if canvas.len() != expected {
         return Err(TagError::BufferLengthMismatch);
     }
 

@@ -138,16 +138,33 @@ pub fn so3_log(r: &Mat3) -> Vec3 {
         ];
     }
     if core::f64::consts::PI - theta < 1e-4 {
-        let mut axis = [
-            sqrt(((r[0][0] + 1.0) * 0.5).max(0.0)),
-            sqrt(((r[1][1] + 1.0) * 0.5).max(0.0)),
-            sqrt(((r[2][2] + 1.0) * 0.5).max(0.0)),
-        ];
-        if r[0][1] + r[1][0] < 0.0 {
-            axis[1] = -axis[1];
-        }
-        if r[0][2] + r[2][0] < 0.0 {
-            axis[2] = -axis[2];
+        // Recover the axis from the largest diagonal so relative YZ signs stay
+        // defined when the X component vanishes.
+        let d0 = r[0][0];
+        let d1 = r[1][1];
+        let d2 = r[2][2];
+        let mut axis = [0.0_f64; 3];
+        if d0 >= d1 && d0 >= d2 {
+            axis[0] = sqrt(((d0 + 1.0) * 0.5).max(0.0));
+            let s = 4.0 * axis[0];
+            if s > 1e-12 {
+                axis[1] = (r[0][1] + r[1][0]) / s;
+                axis[2] = (r[0][2] + r[2][0]) / s;
+            }
+        } else if d1 >= d2 {
+            axis[1] = sqrt(((d1 + 1.0) * 0.5).max(0.0));
+            let s = 4.0 * axis[1];
+            if s > 1e-12 {
+                axis[0] = (r[0][1] + r[1][0]) / s;
+                axis[2] = (r[1][2] + r[2][1]) / s;
+            }
+        } else {
+            axis[2] = sqrt(((d2 + 1.0) * 0.5).max(0.0));
+            let s = 4.0 * axis[2];
+            if s > 1e-12 {
+                axis[0] = (r[0][2] + r[2][0]) / s;
+                axis[1] = (r[1][2] + r[2][1]) / s;
+            }
         }
         let n = norm3(axis).max(1e-12);
         return scale3(axis, theta / n);

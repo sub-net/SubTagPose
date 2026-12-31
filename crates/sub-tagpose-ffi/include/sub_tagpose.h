@@ -86,9 +86,19 @@ typedef struct SubTagBundleInfo {
 const char *sub_tagpose_version(void);
 const char *sub_tagpose_last_error(void);
 
+/* Caller contract: `family_id` is a known tag family. Returns NULL on error. */
 SubTagDetector *sub_tagpose_detector_new(uint8_t family_id, uint8_t bits_corrected, uint8_t decimate, uint8_t min_contrast);
+/* Caller contract: `det` is NULL or a pointer from `sub_tagpose_detector_new`. */
 void sub_tagpose_detector_free(SubTagDetector *det);
 
+/*
+ * Caller contract:
+ * - `det` comes from `sub_tagpose_detector_new`.
+ * - `gray` is non-NULL, aligned for `uint8_t`, and readable for `width * height` bytes.
+ * - `width * height` must not overflow and the byte length must be `<= PTRDIFF_MAX`.
+ * - `out_ptr` and `out_len` are writable.
+ * - On success with `*out_len > 0`, free `*out_ptr` with `sub_tagpose_free`.
+ */
 int32_t sub_tagpose_detect_gray(
     SubTagDetector *det,
     const uint8_t *gray,
@@ -98,6 +108,10 @@ int32_t sub_tagpose_detect_gray(
     size_t *out_len
 );
 
+/*
+ * Caller contract: `corners_px` holds 4 aligned `[x, y]` pairs. `intrinsics` and
+ * `out_pose` are aligned, non-NULL, and valid for their types.
+ */
 int32_t sub_tagpose_solve_pose(
     const float corners_px[4][2],
     double tag_size_m,
@@ -105,6 +119,11 @@ int32_t sub_tagpose_solve_pose(
     SubTagPose *out_pose
 );
 
+/*
+ * Caller contract: `corrs` is aligned and readable for `count` records.
+ * `count * sizeof(SubTagCorrespondence)` must be `<= PTRDIFF_MAX`.
+ * `out_fit` is aligned and writable.
+ */
 int32_t sub_tagpose_align_se3(
     const SubTagCorrespondence *corrs,
     size_t count,
@@ -112,6 +131,10 @@ int32_t sub_tagpose_align_se3(
     SubTagAlignFit *out_fit
 );
 
+/*
+ * Caller contract: `bytes` is readable for `len` bytes and `len <= PTRDIFF_MAX`.
+ * On success with detections, free `*out_dets` with `sub_tagpose_free`.
+ */
 int32_t sub_tagpose_decode_tgp1(
     const uint8_t *bytes,
     size_t len,
@@ -120,6 +143,11 @@ int32_t sub_tagpose_decode_tgp1(
     size_t *out_det_len
 );
 
+/*
+ * Caller contract: `ptr` and `len` match an allocation returned by this library.
+ * Pass `elem_size = sizeof(SubTagDetection)`. A mismatched `elem_size` still
+ * frees a valid library allocation so the buffer cannot leak.
+ */
 void sub_tagpose_free(void *ptr, size_t len, size_t elem_size);
 
 #ifdef __cplusplus

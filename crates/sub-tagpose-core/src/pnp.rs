@@ -427,6 +427,27 @@ fn refine_procay78(
     Some((r, t, sse))
 }
 
+/// Maximum particle count accepted by [`sample_lie_flow_pnp`].
+pub const MAX_LIE_PARTICLES: usize = 256;
+/// Maximum flow steps accepted by [`sample_lie_flow_pnp`].
+pub const MAX_LIE_STEPS: usize = 64;
+
+fn validate_lie_flow(cfg: &LieFlowConfig) -> Result<(), TagError> {
+    if cfg.particle_count > MAX_LIE_PARTICLES || cfg.steps > MAX_LIE_STEPS {
+        return Err(TagError::InvalidLieFlow);
+    }
+    if !cfg.step_size.is_finite()
+        || cfg.step_size <= 0.0
+        || !cfg.damping.is_finite()
+        || cfg.damping < 0.0
+        || !cfg.pixel_sigma.is_finite()
+        || cfg.pixel_sigma <= 0.0
+    {
+        return Err(TagError::InvalidLieFlow);
+    }
+    Ok(())
+}
+
 /// Optional Bayesian Lie-group kinetic particle flow sampler for ambiguous/multi-modal PnP
 /// (`arxiv:2612.43084`). Evolves particles in `se(3)` phase space from the `PnP-ProCay78` seeds.
 pub fn sample_lie_flow_pnp(
@@ -435,6 +456,7 @@ pub fn sample_lie_flow_pnp(
     intrinsics: &CameraIntrinsics,
     cfg: &LieFlowConfig,
 ) -> Result<Vec<PoseParticle>, TagError> {
+    validate_lie_flow(cfg)?;
     let base = solve_planar_pose(corners_px, tag_size_m, intrinsics)?;
     let obj = tag_object_corners(tag_size_m);
     let mut img = [[0.0_f64; 2]; 4];

@@ -35,6 +35,23 @@ fn clear_err() {
     LAST_ERR.with(|slot| *slot.borrow_mut() = None);
 }
 
+/// Reject slice constructions that would violate `from_raw_parts` preconditions.
+fn raw_slice_ok<T>(ptr: *const T, count: usize) -> bool {
+    if count == 0 {
+        return true;
+    }
+    if ptr.is_null() {
+        return false;
+    }
+    let Some(bytes) = count.checked_mul(core::mem::size_of::<T>()) else {
+        return false;
+    };
+    if bytes > isize::MAX as usize {
+        return false;
+    }
+    (ptr as usize).is_multiple_of(core::mem::align_of::<T>())
+}
+
 pub struct SubTagDetector {
     inner: Detector,
 }
@@ -187,6 +204,10 @@ pub unsafe extern "C" fn sub_tagpose_detect_gray(
         set_err("dimension overflow");
         return SUB_TAGPOSE_ERR_ARG;
     };
+    if !raw_slice_ok(gray, n) {
+        set_err("invalid gray slice length or alignment");
+        return SUB_TAGPOSE_ERR_ARG;
+    }
     let res = catch_unwind(AssertUnwindSafe(|| {
         let buf = slice::from_raw_parts(gray, n);
         let found = (*det).inner.detect_gray(buf, width, height)?;
@@ -238,6 +259,14 @@ pub unsafe extern "C" fn sub_tagpose_solve_pose(
         set_err("null pointer argument");
         return SUB_TAGPOSE_ERR_NULL;
     }
+    if !raw_slice_ok(corners_px, 4) {
+        set_err("invalid corners slice alignment");
+        return SUB_TAGPOSE_ERR_ARG;
+    }
+    if !raw_slice_ok(intrinsics, 1) || !raw_slice_ok(out_pose, 1) {
+        set_err("invalid pose pointer alignment");
+        return SUB_TAGPOSE_ERR_ARG;
+    }
     let res = catch_unwind(AssertUnwindSafe(|| {
         let cs = slice::from_raw_parts(corners_px, 4);
         let arr = [cs[0], cs[1], cs[2], cs[3]];
@@ -286,6 +315,10 @@ pub unsafe extern "C" fn sub_tagpose_align_se3(
     if corrs.is_null() || out_fit.is_null() {
         set_err("null pointer argument");
         return SUB_TAGPOSE_ERR_NULL;
+    }
+    if !raw_slice_ok(corrs, count) || !raw_slice_ok(out_fit, 1) {
+        set_err("invalid correspondence slice length or alignment");
+        return SUB_TAGPOSE_ERR_ARG;
     }
     let res = catch_unwind(AssertUnwindSafe(|| {
         let raw = slice::from_raw_parts(corrs, count);
@@ -339,6 +372,10 @@ pub unsafe extern "C" fn sub_tagpose_decode_tgp1(
     if bytes.is_null() || out_info.is_null() || out_dets.is_null() || out_det_len.is_null() {
         set_err("null pointer argument");
         return SUB_TAGPOSE_ERR_NULL;
+    }
+    if !raw_slice_ok(bytes, len) {
+        set_err("invalid TGP1 slice length or alignment");
+        return SUB_TAGPOSE_ERR_ARG;
     }
     let res = catch_unwind(AssertUnwindSafe(|| {
         let slice = slice::from_raw_parts(bytes, len);
@@ -403,9 +440,14 @@ pub unsafe extern "C" fn sub_tagpose_free(
         return;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if elem_size == std::mem::size_of::<SubTagDetection>() {
-            let s = slice::from_raw_parts_mut(ptr.cast::<SubTagDetection>(), len);
-            drop(Box::from_raw(s));
+        // This library only returns `SubTagDetection` arrays. Reconstruct with the
+        // known element type so a wrong `elem_size` cannot leak the allocation.
+        let typed = ptr.cast::<SubTagDetection>();
+        if !raw_slice_ok(typed, len) {
+            return;
         }
+        let _ = elem_size;
+        let s = slice::from_raw_parts_mut(typed, len);
+        drop(Box::from_raw(s));
     }));
 }
