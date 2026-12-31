@@ -6,9 +6,9 @@ use libm::{cos, sin, sqrt};
 
 use crate::error::AlignError;
 use crate::linalg::{
-    add3, constraint_rank, dot3, invert_6x6, mat3_from_quat, mat3_mul, mat3_mul_vec,
-    mat3_transpose, orthonormalize_so3, quat_from_mat3, so3_exp, so3_log, solve_linear, sub3,
-    wrap_angle,
+    add3, constraint_rank, cross3, dot3, invert_6x6, mat3_from_quat, mat3_mul, mat3_mul_vec,
+    mat3_transpose, orthogonalize, orthonormalize_so3, quat_from_mat3, scale3, so3_exp, so3_log,
+    solve_linear, sub3, wrap_angle,
 };
 use crate::types::{
     AlignConfig, AlignmentFit, PlanarCorrespondence, PlanarFit, PoseCorrespondence, Se2, Se3,
@@ -290,71 +290,110 @@ pub fn align_se3_huber(
     let mut r = r_rough;
     let mut t = t_rough;
 
-    let mut rank_rows: Vec<[f64; 6]> = Vec::new();
+    for corr in correspondences {
+        if !finite3(corr.src_m) || !finite3(corr.dst_m) {
+            return Err(AlignError::InvalidSample);
+        }
+        validate_weight(corr.weight)?;
+    }
     let mut iters = 0u8;
-
+    let mut rank_rotation = r;
+    let rough_t = mat3_transpose(&r_rough);
     for round in 0..=cfg.max_iterations {
         iters = round;
-        let mut h = [[0.0_f64; 6]; 6];
-        let mut b = [0.0_f64; 6];
-        rank_rows.clear();
-
+        rank_rotation = r;
+        // J = [I, -[p]x]. Accumulate only the nonzero blocks of J' W J.
+        let mut weight = wt;
+        let mut center = [0.0; 3];
+        let mut bt = [0.0; 3];
+        let mut br = [0.0; 3];
+        let mut inertia = [[0.0; 3]; 3];
         for corr in correspondences {
-            if !finite3(corr.src_m) || !finite3(corr.dst_m) {
-                return Err(AlignError::InvalidSample);
-            }
-            let base_w = validate_weight(corr.weight)?;
-            if base_w == 0.0 {
+            if corr.weight == 0.0 {
                 continue;
             }
-            let p_src = [
-                f64::from(corr.src_m[0]),
-                f64::from(corr.src_m[1]),
-                f64::from(corr.src_m[2]),
-            ];
-            let p_dst = [
-                f64::from(corr.dst_m[0]),
-                f64::from(corr.dst_m[1]),
-                f64::from(corr.dst_m[2]),
-            ];
-            let rp = mat3_mul_vec(&r, p_src);
-            let e = sub3(add3(rp, t), p_dst);
-            let en = sqrt(dot3(e, e));
-            let w = base_w * huber_weight(en, delta);
-            // Left perturbation: (I + [dw]_x) rp + t + dt => dE/dt = I, dE/dw = -[rp]_x.
-            let rows = [
-                [1.0, 0.0, 0.0, 0.0, rp[2], -rp[1]],
-                [0.0, 1.0, 0.0, -rp[2], 0.0, rp[0]],
-                [0.0, 0.0, 1.0, rp[1], -rp[0], 0.0],
-            ];
-            for (axis, row) in rows.iter().enumerate() {
-                rank_rows.push(*row);
-                for a in 0..6 {
-                    for c in 0..6 {
-                        h[a][c] += w * row[a] * row[c];
-                    }
-                    b[a] -= w * row[a] * e[axis];
-                }
+            let p = mat3_mul_vec(&r, corr.src_m.map(f64::from));
+            let e = sub3(add3(p, t), corr.dst_m.map(f64::from));
+            let d2 = dot3(e, e);
+            let mut w = f64::from(corr.weight);
+            if d2 > delta * delta {
+                w *= delta / sqrt(d2);
+            }
+            let wp = scale3(p, w);
+            weight += w;
+            center = add3(center, wp);
+            bt = sub3(bt, scale3(e, w));
+            br = sub3(br, cross3(wp, e));
+            let [xx, yy, zz] = [wp[0] * p[0], wp[1] * p[1], wp[2] * p[2]];
+            inertia[0][0] += yy + zz;
+            inertia[1][1] += xx + zz;
+            inertia[2][2] += xx + yy;
+            inertia[0][1] -= wp[0] * p[1];
+            inertia[0][2] -= wp[0] * p[2];
+            inertia[1][2] -= wp[1] * p[2];
+        }
+        if round != 0 {
+            let w_err = so3_log(&mat3_mul(&r, &rough_t));
+            bt = sub3(bt, scale3(sub3(t, t_rough), wt));
+            br = sub3(br, scale3(w_err, wr));
+        }
+
+        // Eliminate the scalar translation block. The Schur complement
+        // subtracts the inertia of the weighted centroid, including the prior.
+        let inv = 1.0 / weight;
+        let mean = scale3(center, inv);
+        let [xx, yy, zz] = [
+            center[0] * mean[0],
+            center[1] * mean[1],
+            center[2] * mean[2],
+        ];
+        inertia[0][0] += wr - (yy + zz);
+        inertia[1][1] += wr - (xx + zz);
+        inertia[2][2] += wr - (xx + yy);
+        for i in 0..3 {
+            for j in i + 1..3 {
+                inertia[i][j] += center[i] * mean[j];
+                inertia[j][i] = inertia[i][j];
             }
         }
-        // Weak restoring prior toward `rough` (Hessian damping plus RHS).
-        let w_err = so3_log(&mat3_mul(&r, &mat3_transpose(&r_rough)));
-        for a in 0..3 {
-            h[a][a] += wt;
-            h[a + 3][a + 3] += wr;
-            b[a] -= wt * (t[a] - t_rough[a]);
-            b[a + 3] -= wr * w_err[a];
-        }
-        let step = solve_linear(h, b, 1e-12).ok_or(AlignError::SingularSystem)?;
-        t = add3(t, [step[0], step[1], step[2]]);
-        r = orthonormalize_so3(&mat3_mul(&so3_exp([step[3], step[4], step[5]]), &r));
-        let step_len = sqrt(step.iter().map(|v| v * v).sum::<f64>());
-        if step_len < 1e-6 {
+        let rhs = sub3(br, cross3(mean, bt));
+        let dw = solve_linear(inertia, rhs, 1e-12).ok_or(AlignError::SingularSystem)?;
+        let dt = add3(scale3(bt, inv), cross3(mean, dw));
+        t = add3(t, dt);
+        // Each update is a rotation. Remove accumulated roundoff once
+        // after the bounded iteration loop, before exporting the fit.
+        r = mat3_mul(&so3_exp(dw), &r);
+        if dot3(dt, dt) + dot3(dw, dw) < 1e-12 {
             break;
         }
     }
 
-    let rank = constraint_rank(&rank_rows, f64::from(cfg.rank_eps)) as u8;
+    r = orthonormalize_so3(&r);
+
+    // Rank uses unweighted rows at the last linearization, before the step.
+    let rows = correspondences
+        .iter()
+        .filter(|c| c.weight != 0.0)
+        .flat_map(|corr| {
+            let [x, y, z] = mat3_mul_vec(&rank_rotation, corr.src_m.map(f64::from));
+            [
+                [1., 0., 0., 0., z, -y],
+                [0., 1., 0., -z, 0., x],
+                [0., 0., 1., y, -x, 0.],
+            ]
+        });
+    let mut basis = [[0.0; 6]; 6];
+    let mut rank = 0;
+    for row in rows {
+        if let Some(v) = orthogonalize(row, &basis[..rank], f64::from(cfg.rank_eps)) {
+            basis[rank] = v;
+            rank += 1;
+            if rank == 6 {
+                break;
+            }
+        }
+    }
+    let rank = rank as u8;
     if rank < 6 {
         return Err(AlignError::UnderDetermined { rank, required: 6 });
     }
@@ -378,11 +417,11 @@ pub fn align_se3_huber(
             f64::from(corr.dst_m[2]),
         ];
         let e = sub3(add3(mat3_mul_vec(&r, p_src), t), p_dst);
-        let d = sqrt(dot3(e, e));
-        if d > delta {
+        let d2 = dot3(e, e);
+        if d2 > delta * delta {
             outliers.push(idx);
         }
-        sum2 += d * d;
+        sum2 += d2;
     }
     if active == 0 {
         return Err(AlignError::NoSamples);

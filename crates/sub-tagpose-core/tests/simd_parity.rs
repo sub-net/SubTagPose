@@ -53,25 +53,33 @@ fn decimate_simd_matches_scalar() {
 
 #[test]
 fn tile_minmax_and_threshold_match_scalar() {
-    let w = 64usize;
-    let h = 48usize;
-    let tw = w / 4;
-    let th = h / 4;
-    let img = patterned(w * h);
-    let mut min_a = vec![0u8; tw * th];
-    let mut max_a = vec![0u8; tw * th];
-    let mut min_b = vec![0u8; tw * th];
-    let mut max_b = vec![0u8; tw * th];
-    tile_minmax(&img, w, tw, th, &mut min_a, &mut max_a);
-    tile_minmax_scalar(&img, w, tw, th, &mut min_b, &mut max_b);
-    assert_eq!(min_a, min_b);
-    assert_eq!(max_a, max_b);
+    for (w, h) in [(64usize, 48usize), (73, 19), (31, 5), (35, 9)] {
+        let tw = w / 4;
+        let th = h / 4;
+        let img = patterned(w * h);
+        let mut min_a = vec![0u8; tw * th];
+        let mut max_a = vec![0u8; tw * th];
+        let mut min_b = vec![0u8; tw * th];
+        let mut max_b = vec![0u8; tw * th];
+        tile_minmax(&img, w, tw, th, &mut min_a, &mut max_a);
+        tile_minmax_scalar(&img, w, tw, th, &mut min_b, &mut max_b);
+        assert_eq!(min_a, min_b);
+        assert_eq!(max_a, max_b);
 
-    let mut out_a = vec![0u8; w * h];
-    let mut out_b = vec![0u8; w * h];
-    threshold_mask(&img, w, h, tw, th, &min_a, &max_a, 5, &mut out_a);
-    threshold_mask_scalar(&img, w, h, tw, th, &min_b, &max_b, 5, &mut out_b);
-    assert_eq!(out_a, out_b);
+        let mut out_a = vec![0u8; w * h];
+        let mut out_b = vec![0u8; w * h];
+        for contrast in [0, 5, 220, 255] {
+            threshold_mask(&img, w, h, tw, th, &min_a, &max_a, contrast, &mut out_a);
+            threshold_mask_scalar(&img, w, h, tw, th, &min_b, &max_b, contrast, &mut out_b);
+            assert_eq!(out_a, out_b);
+        }
+    }
+}
+
+#[test]
+fn zero_width_rows_have_no_left_neighbor() {
+    left_equal_mask(&[], 0, 3, &mut []);
+    left_equal_mask_scalar(&[], 0, 3, &mut []);
 }
 
 #[test]
@@ -95,11 +103,14 @@ fn left_equal_mask_matches_scalar() {
 
 #[test]
 fn hamming_simd_matches_scalar_and_ties() {
-    for (i, &code) in TAG36H11_CODES.iter().enumerate().take(32) {
+    for (i, &code) in TAG36H11_CODES.iter().enumerate() {
         assert_eq!(best_hamming(code, 2), best_hamming_scalar(code, 2));
         assert_eq!(best_hamming(code, 2).map(|t| t.0), Some(i as u16));
         let noisy = code ^ 0b101;
         assert_eq!(best_hamming(noisy, 2), best_hamming_scalar(noisy, 2));
+    }
+    for key in [0, 0x123456789, 0xabcdef012, u64::MAX] {
+        assert_eq!(best_hamming(key, 64), best_hamming_scalar(key, 64));
     }
     // A far codeword must miss under the correction radius.
     assert_eq!(best_hamming(0, 0), best_hamming_scalar(0, 0));

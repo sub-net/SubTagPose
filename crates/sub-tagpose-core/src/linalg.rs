@@ -1,6 +1,5 @@
 //! Pure `#![no_std]` `f64` linear algebra and `SO(3)`/`SE(3)` Lie-group primitives.
 
-use alloc::vec::Vec;
 use libm::{acos, atan2, cos, sin, sqrt};
 
 pub type Vec3 = [f64; 3];
@@ -380,33 +379,45 @@ pub fn wrap_angle(a: f64) -> f64 {
 
 /// Gram-Schmidt effective rank of constraint Jacobian rows in `R^N`.
 pub fn constraint_rank<const N: usize>(rows: &[[f64; N]], eps: f64) -> usize {
-    let mut basis: Vec<[f64; N]> = Vec::new();
-    for row in rows {
-        let mut v = *row;
-        let len2: f64 = v.iter().map(|x| x * x).sum();
-        if !len2.is_finite() || len2 < 1e-18 {
-            continue;
-        }
-        let inv = 1.0 / sqrt(len2);
-        for x in &mut v {
-            *x *= inv;
-        }
-        for b in &basis {
-            let d: f64 = v.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
-            for (x, y) in v.iter_mut().zip(b.iter()) {
-                *x -= d * *y;
-            }
-        }
-        let rem2: f64 = v.iter().map(|x| x * x).sum();
-        let rem = sqrt(rem2);
-        if rem > eps {
-            for x in &mut v {
-                *x /= rem;
-            }
+    let mut basis = alloc::vec::Vec::new();
+    for &row in rows {
+        if let Some(v) = orthogonalize(row, &basis, eps) {
             basis.push(v);
+            if basis.len() == N {
+                break;
+            }
         }
     }
     basis.len()
+}
+
+pub(crate) fn orthogonalize<const N: usize>(
+    mut v: [f64; N],
+    basis: &[[f64; N]],
+    eps: f64,
+) -> Option<[f64; N]> {
+    let len2: f64 = v.iter().map(|x| x * x).sum();
+    if !len2.is_finite() || len2 < 1e-18 {
+        return None;
+    }
+    // Orthogonal projection is linear. Apply the relative tolerance
+    // before normalization so each accepted row needs just one sqrt.
+    for b in basis {
+        let d: f64 = v.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+        for (x, y) in v.iter_mut().zip(b.iter()) {
+            *x -= d * *y;
+        }
+    }
+    let rem2: f64 = v.iter().map(|x| x * x).sum();
+    if rem2 > eps * eps * len2 {
+        let inv = 1.0 / sqrt(rem2);
+        for x in &mut v {
+            *x *= inv;
+        }
+        Some(v)
+    } else {
+        None
+    }
 }
 
 /// Solve a 3x3 homography `H` (`h33 = 1`) mapping `src[i]` to `dst[i]` with Hartley normalization.

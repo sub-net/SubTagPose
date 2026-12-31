@@ -41,6 +41,7 @@ pub fn solve_planar_pose(
 
     let obj = tag_object_corners(tag_size_m);
     let mut img = [[0.0_f64; 2]; 4];
+    let mut dst_norm = [[0.0; 2]; 4];
     let mut rays = [[0.0_f64; 3]; 4];
     for i in 0..4 {
         let u = f64::from(corners_px[i][0]);
@@ -54,6 +55,7 @@ pub fn solve_planar_pose(
             (v - intrinsics.cy) / intrinsics.fy,
             1.0,
         ];
+        dst_norm[i] = [q[0], q[1]];
         let n = norm3(q);
         rays[i] = scale3(q, 1.0 / n);
     }
@@ -66,36 +68,22 @@ pub fn solve_planar_pose(
         [h_half, -h_half],
         [-h_half, -h_half],
     ];
-    let dst_norm = [
-        [
-            (img[0][0] - intrinsics.cx) / intrinsics.fx,
-            (img[0][1] - intrinsics.cy) / intrinsics.fy,
-        ],
-        [
-            (img[1][0] - intrinsics.cx) / intrinsics.fx,
-            (img[1][1] - intrinsics.cy) / intrinsics.fy,
-        ],
-        [
-            (img[2][0] - intrinsics.cx) / intrinsics.fx,
-            (img[2][1] - intrinsics.cy) / intrinsics.fy,
-        ],
-        [
-            (img[3][0] - intrinsics.cx) / intrinsics.fx,
-            (img[3][1] - intrinsics.cy) / intrinsics.fy,
-        ],
-    ];
     let hmat = solve_homography_4pt(&src_plane, &dst_norm).ok_or(TagError::DegenerateGeometry)?;
 
     // Deterministic two-canonical-vector seeds (`e1 = [1,0,0]`, `e2 = [0,1,0]`) plus planar flip.
     let seeds = build_canonical_seeds(&hmat)?;
-    let mut solved: Vec<(Mat3, Vec3, f64)> = Vec::with_capacity(seeds.len());
-    for (r0, t0) in seeds {
-        if let Some((r, t, sse)) = refine_procay78(r0, t0, &obj, &img, &rays, intrinsics) {
+    let factor = factor_ray_system(&rays).ok_or(TagError::PoseConvergenceFailed)?;
+    let mut solutions = [([[0.0; 3]; 3], [0.0; 3], 0.0); 3];
+    let mut count = 0;
+    for r0 in seeds {
+        if let Some((r, t, sse)) = refine_procay78(r0, &obj, &img, &rays, &factor, intrinsics) {
             if check_chirality(&r, t, &obj) {
-                solved.push((r, t, sse));
+                solutions[count] = (r, t, sse);
+                count += 1;
             }
         }
     }
+    let solved = &mut solutions[..count];
     if solved.is_empty() {
         return Err(TagError::PoseConvergenceFailed);
     }
@@ -146,7 +134,7 @@ fn to_se3(r: &Mat3, t: Vec3) -> Se3 {
     }
 }
 
-fn build_canonical_seeds(hmat: &Mat3) -> Result<Vec<(Mat3, Vec3)>, TagError> {
+fn build_canonical_seeds(hmat: &Mat3) -> Result<[Mat3; 3], TagError> {
     let mut c1 = [hmat[0][0], hmat[1][0], hmat[2][0]];
     let mut c2 = [hmat[0][1], hmat[1][1], hmat[2][1]];
     let mut t = [hmat[0][2], hmat[1][2], hmat[2][2]];
@@ -187,7 +175,7 @@ fn build_canonical_seeds(hmat: &Mat3) -> Result<Vec<(Mat3, Vec3)>, TagError> {
     let n_flip = sub3(n_vec, scale3(t_dir, 2.0 * proj));
     let r_flip = reflection_seed(&r_a, n_flip);
 
-    Ok(alloc::vec![(r_a, t), (r_b, t), (r_flip, t)])
+    Ok([r_a, r_b, r_flip])
 }
 
 fn reflection_seed(r_a: &Mat3, n_flip: Vec3) -> Mat3 {
@@ -335,31 +323,25 @@ fn check_chirality(r: &Mat3, t: Vec3, obj: &[Vec3; 4]) -> bool {
 
 fn refine_procay78(
     mut r_base: Mat3,
-    t_init: Vec3,
     obj: &[Vec3; 4],
     img: &[[f64; 2]; 4],
     rays: &[Vec3; 4],
+    factor: &RayFactor,
     intr: &CameraIntrinsics,
 ) -> Option<(Mat3, Vec3, f64)> {
     // Phase 1: Cayley 3-DoF optimization with analytically eliminated translation `t(R(c))`.
-    let factor = factor_ray_system(rays)?;
     let mut c = [0.0_f64; 3];
-    let mut t = eliminate_translation(&r_base, obj, rays, &factor).unwrap_or(t_init);
-    let (_, mut sse) = reprojection_residuals(&r_base, t, obj, img, intr)?;
+    let mut t = eliminate_translation(&r_base, obj, rays, factor)?;
+    let (mut res0, mut sse) = reprojection_residuals(&r_base, t, obj, img, intr)?;
     let mut lambda = 1e-3;
     let eps = 1e-6;
 
     for _ in 0..16 {
-        let r_cur = mat3_mul(&r_base, &mat3_from_cayley(c));
-        let t_cur = eliminate_translation(&r_cur, obj, rays, &factor)?;
-        let (res0, sse0) = reprojection_residuals(&r_cur, t_cur, obj, img, intr)?;
-        sse = sse0;
-        t = t_cur;
-
+        let sse0 = sse;
         let mut j = [[0.0_f64; 3]; 8];
         let mut ok = true;
         // Batched SoA perturbations of the three Cayley axes.
-        let mut pert_r = [r_cur; 3];
+        let mut pert_r = [r_base; 3];
         for k in 0..3 {
             let mut cp = c;
             cp[k] += eps;
@@ -367,7 +349,7 @@ fn refine_procay78(
         }
         for k in 0..3 {
             let rp = pert_r[k];
-            let Some(tp) = eliminate_translation(&rp, obj, rays, &factor) else {
+            let Some(tp) = eliminate_translation(&rp, obj, rays, factor) else {
                 ok = false;
                 break;
             };
@@ -401,9 +383,11 @@ fn refine_procay78(
         };
         let c_try = [c[0] + dc[0], c[1] + dc[1], c[2] + dc[2]];
         let r_try = mat3_mul(&r_base, &mat3_from_cayley(c_try));
-        if let Some(t_try) = eliminate_translation(&r_try, obj, rays, &factor) {
-            if let Some((_, sse_try)) = reprojection_residuals(&r_try, t_try, obj, img, intr) {
+        if let Some(t_try) = eliminate_translation(&r_try, obj, rays, factor) {
+            if let Some((res_try, sse_try)) = reprojection_residuals(&r_try, t_try, obj, img, intr)
+            {
                 if sse_try < sse0 {
+                    res0 = res_try;
                     c = c_try;
                     t = t_try;
                     sse = sse_try;
@@ -412,6 +396,8 @@ fn refine_procay78(
                     if norm3(c) > 1.0 {
                         r_base = orthonormalize_so3(&r_try);
                         c = [0.0; 3];
+                        t = eliminate_translation(&r_base, obj, rays, factor)?;
+                        (res0, sse) = reprojection_residuals(&r_base, t, obj, img, intr)?;
                     }
                     if norm3(dc) < 1e-9 {
                         break;
@@ -421,7 +407,9 @@ fn refine_procay78(
             }
         }
         lambda *= 10.0;
-        if lambda > 1e8 {
+        // A rejected step below the convergence tolerance is stationary
+        // too. More damping would only shrink the same update.
+        if dot3(dc, dc) < 1e-18 || lambda > 1e8 {
             break;
         }
     }
@@ -490,7 +478,7 @@ fn refine_procay78(
             }
         }
         lam6 *= 10.0;
-        if lam6 > 1e8 {
+        if dx.iter().map(|v| v * v).sum::<f64>() < 1e-18 || lam6 > 1e8 {
             break;
         }
     }

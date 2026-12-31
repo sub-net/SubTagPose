@@ -463,9 +463,32 @@ pub fn threshold_mask_scalar(
     }
 }
 
+/// Exclusive ends of constant-color runs, including the final run.
+pub(crate) fn run_ends(row: &[u8], ends: &mut alloc::vec::Vec<usize>) {
+    ends.clear();
+    let mut x = 1;
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    if has_avx2() {
+        // SAFETY: runtime dispatch checks AVX2, kernel bounds both loads.
+        x = unsafe { x86::run_ends_avx2(row, ends) };
+    }
+    while x < row.len() {
+        if row[x - 1] != row[x] {
+            ends.push(x);
+        }
+        x += 1;
+    }
+    if !row.is_empty() {
+        ends.push(row.len());
+    }
+}
+
 /// Mark pixels whose left neighbour has the same non-127 label.
 pub fn left_equal_mask_scalar(thresh: &[u8], w: usize, h: usize, out: &mut [u8]) {
     assert_left_equal_bufs(thresh, w, h, out);
+    if w == 0 {
+        return;
+    }
     for y in 0..h {
         let row = y * w;
         out[row] = 0;
@@ -476,7 +499,7 @@ pub fn left_equal_mask_scalar(thresh: &[u8], w: usize, h: usize, out: &mut [u8])
     }
 }
 
-/// Best `tag36h11` Hamming match. Returns `(id, rot, dist, tie)`.
+/// Best `tag36h11` Hamming match. Returns `(id, rot, dist)` for a unique match.
 pub fn best_hamming_scalar(rcode: u64, bits_corrected: u8) -> Option<(u16, usize, u32)> {
     let mut best_id = 0u16;
     let mut best_rot = 0usize;
@@ -635,9 +658,12 @@ pub fn threshold_mask(
     threshold_mask_scalar(img, w, h, tw, th, tmin, tmax, min_contrast, out);
 }
 
-/// Left-neighbour equality mask used before scalar union-find.
+/// Left-neighbour equality mask for non-unknown pixels.
 pub fn left_equal_mask(thresh: &[u8], w: usize, h: usize, out: &mut [u8]) {
     assert_left_equal_bufs(thresh, w, h, out);
+    if w == 0 {
+        return;
+    }
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
         if has_avx2() {
@@ -691,41 +717,40 @@ pub fn best_hamming(rcode: u64, bits_corrected: u8) -> Option<(u16, usize, u32)>
     best_hamming_scalar(rcode, bits_corrected)
 }
 
-fn select_hamming(dists: &[u32], bits_corrected: u8) -> Option<(u16, usize, u32)> {
-    // `dists` holds 4 * TAG36H11_COUNT distances in rot-major order.
-    let mut best_id = 0u16;
-    let mut best_rot = 0usize;
-    let mut best_dist = u32::MAX;
+// Filter whole dictionary blocks in registers. Only candidates within
+// the correction radius need a scalar distance and tie comparison.
+#[inline(always)]
+fn search_hamming<const N: usize>(
+    mut key: u64,
+    radius: u8,
+    mut candidates: impl FnMut(u64, &[u64; N]) -> u32,
+) -> Option<(u16, usize, u32)> {
+    let (blocks, tail) = TAG36H11_CODES.as_chunks::<N>();
+    let mut best = (0u16, 0usize, u32::from(radius) + 1);
     let mut tie = false;
-    let max_d = u32::from(bits_corrected);
     for rot in 0..4 {
-        for id in 0..TAG36H11_COUNT {
-            let d = dists[rot * TAG36H11_COUNT + id];
-            if d < best_dist {
-                best_dist = d;
-                best_id = id as u16;
-                best_rot = rot;
+        let mut consider = |id: usize| {
+            let d = (key ^ TAG36H11_CODES[id]).count_ones();
+            if d < best.2 {
+                best = (id as u16, rot, d);
                 tie = false;
-            } else if d == best_dist && id as u16 != best_id {
+            } else if d == best.2 && best.0 != id as u16 {
                 tie = true;
             }
+        };
+        for (i, codes) in blocks.iter().enumerate() {
+            let mut mask = candidates(key, codes);
+            while mask != 0 {
+                consider(i * N + mask.trailing_zeros() as usize);
+                mask &= mask - 1;
+            }
         }
-    }
-    if best_dist > max_d || tie {
-        None
-    } else {
-        Some((best_id, best_rot, best_dist))
-    }
-}
-
-fn fill_hamming_scalar(rcode: u64, dists: &mut [u32]) {
-    let mut cur = rcode;
-    for rot in 0..4 {
-        for (id, &code) in TAG36H11_CODES.iter().enumerate().take(TAG36H11_COUNT) {
-            dists[rot * TAG36H11_COUNT + id] = (cur ^ code).count_ones();
+        for id in TAG36H11_COUNT - tail.len()..TAG36H11_COUNT {
+            consider(id);
         }
-        cur = rotate90_36(cur);
+        key = rotate90_36(key);
     }
+    (!tie && best.2 <= u32::from(radius)).then_some(best)
 }
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
@@ -808,13 +833,10 @@ mod x86 {
 
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn decimate_2x2_avx2(gray: &[u8], w: usize, h: usize, out: &mut [u8]) {
-        use core::arch::x86_64::{
-            __m256i, _mm256_add_epi16, _mm256_and_si256, _mm256_loadu_si256, _mm256_packus_epi16,
-            _mm256_permute4x64_epi64, _mm256_set1_epi16, _mm256_srli_epi16,
-        };
+        use core::arch::x86_64::*;
         let dw = w / 2;
         let dh = h / 2;
-        let mask = _mm256_set1_epi16(0x00FF);
+        let ones = _mm256_set1_epi8(1);
         for y in 0..dh {
             let r0 = gray[(y * 2) * w..].as_ptr();
             let r1 = gray[(y * 2 + 1) * w..].as_ptr();
@@ -824,14 +846,9 @@ mod x86 {
                 // SAFETY: 32 source bytes fit in each row.
                 let a = unsafe { _mm256_loadu_si256(r0.add(x * 2).cast::<__m256i>()) };
                 let b = unsafe { _mm256_loadu_si256(r1.add(x * 2).cast::<__m256i>()) };
-                let a_even = _mm256_and_si256(a, mask);
-                let a_odd = _mm256_srli_epi16(a, 8);
-                let b_even = _mm256_and_si256(b, mask);
-                let b_odd = _mm256_srli_epi16(b, 8);
-                let sum = _mm256_add_epi16(
-                    _mm256_add_epi16(a_even, a_odd),
-                    _mm256_add_epi16(b_even, b_odd),
-                );
+                // Adjacent unsigned byte pairs sum to at most 510.
+                let sum =
+                    _mm256_add_epi16(_mm256_maddubs_epi16(a, ones), _mm256_maddubs_epi16(b, ones));
                 let avg = _mm256_srli_epi16(sum, 2);
                 let packed = _mm256_packus_epi16(avg, avg);
                 let ordered = _mm256_permute4x64_epi64(packed, 0xD8);
@@ -856,11 +873,26 @@ mod x86 {
         }
     }
 
-    fn hmin4(p: &[u8]) -> u8 {
-        p[0].min(p[1]).min(p[2]).min(p[3])
-    }
-    fn hmax4(p: &[u8]) -> u8 {
-        p[0].max(p[1]).max(p[2]).max(p[3])
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn run_ends_avx2(row: &[u8], ends: &mut alloc::vec::Vec<usize>) -> usize {
+        use core::arch::x86_64::*;
+        let mut x = 1;
+        while x + 32 <= row.len() {
+            // SAFETY: both adjacent 32-byte windows fit inside this row.
+            let (a, b) = unsafe {
+                (
+                    _mm256_loadu_si256(row.as_ptr().add(x - 1).cast()),
+                    _mm256_loadu_si256(row.as_ptr().add(x).cast()),
+                )
+            };
+            let mut changes = !_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32;
+            while changes != 0 {
+                ends.push(x + changes.trailing_zeros() as usize);
+                changes &= changes - 1;
+            }
+            x += 32;
+        }
+        x
     }
 
     #[target_feature(enable = "sse2")]
@@ -873,7 +905,6 @@ mod x86 {
         tmax: &mut [u8],
     ) {
         tile_minmax_scalar(img, w, tw, th, tmin, tmax);
-        let _ = (hmin4, hmax4);
     }
 
     #[target_feature(enable = "avx2")]
@@ -885,31 +916,48 @@ mod x86 {
         tmin: &mut [u8],
         tmax: &mut [u8],
     ) {
-        use core::arch::x86_64::{
-            __m128i, _mm_extract_epi8, _mm_loadu_si128, _mm_max_epu8, _mm_min_epu8, _mm_srli_si128,
-        };
+        use core::arch::x86_64::*;
+        if tw == 0 {
+            return;
+        }
         for ty in 0..th {
-            for tx in 0..tw {
-                let mut pix = [0u8; 16];
-                for dy in 0..4 {
-                    let src = &img[(ty * 4 + dy) * w + tx * 4..][..4];
-                    pix[dy * 4..dy * 4 + 4].copy_from_slice(src);
-                }
-                // SAFETY: `pix` holds 16 initialized bytes. Unaligned load is allowed.
-                let v = unsafe { _mm_loadu_si128(pix.as_ptr().cast::<__m128i>()) };
-                let mut mn = v;
-                let mut mx = v;
-                mn = _mm_min_epu8(mn, _mm_srli_si128(mn, 8));
-                mx = _mm_max_epu8(mx, _mm_srli_si128(mx, 8));
-                mn = _mm_min_epu8(mn, _mm_srli_si128(mn, 4));
-                mx = _mm_max_epu8(mx, _mm_srli_si128(mx, 4));
-                mn = _mm_min_epu8(mn, _mm_srli_si128(mn, 2));
-                mx = _mm_max_epu8(mx, _mm_srli_si128(mx, 2));
-                mn = _mm_min_epu8(mn, _mm_srli_si128(mn, 1));
-                mx = _mm_max_epu8(mx, _mm_srli_si128(mx, 1));
+            let mut tx = 0;
+            while tx + 8 <= tw {
+                let base = ty * 4 * w + tx * 4;
+                // SAFETY: the checked tile span covers all four 32-byte rows.
+                let [a, b, c, d] = [0, 1, 2, 3].map(|dy| unsafe {
+                    _mm256_loadu_si256(img.as_ptr().add(base + dy * w).cast())
+                });
+                let mut lo = _mm256_min_epu8(_mm256_min_epu8(a, b), _mm256_min_epu8(c, d));
+                let mut hi = _mm256_max_epu8(_mm256_max_epu8(a, b), _mm256_max_epu8(c, d));
+                // Reduce within each dword, then collect its low byte.
+                lo = _mm256_min_epu8(lo, _mm256_srli_epi32::<16>(lo));
+                hi = _mm256_max_epu8(hi, _mm256_srli_epi32::<16>(hi));
+                lo = _mm256_min_epu8(lo, _mm256_srli_epi32::<8>(lo));
+                hi = _mm256_max_epu8(hi, _mm256_srli_epi32::<8>(hi));
+                let pick = _mm256_set1_epi32(0x0c080400);
                 let idx = ty * tw + tx;
-                tmin[idx] = _mm_extract_epi8(mn, 0) as u8;
-                tmax[idx] = _mm_extract_epi8(mx, 0) as u8;
+                for (v, dst) in [(lo, &mut *tmin), (hi, &mut *tmax)] {
+                    let bytes = _mm256_shuffle_epi8(v, pick);
+                    let packed = _mm_unpacklo_epi32(
+                        _mm256_castsi256_si128(bytes),
+                        _mm256_extracti128_si256::<1>(bytes),
+                    );
+                    // SAFETY: eight contiguous tiles fit in each output.
+                    unsafe { _mm_storel_epi64(dst.as_mut_ptr().add(idx).cast(), packed) };
+                }
+                tx += 8;
+            }
+            if tx < tw {
+                let idx = ty * tw + tx;
+                tile_minmax_scalar(
+                    &img[ty * 4 * w + tx * 4..],
+                    w,
+                    tw - tx,
+                    1,
+                    &mut tmin[idx..],
+                    &mut tmax[idx..],
+                );
             }
         }
     }
@@ -943,49 +991,47 @@ mod x86 {
         min_contrast: u8,
         out: &mut [u8],
     ) {
-        use core::arch::x86_64::{
-            __m256i, _mm256_and_si256, _mm256_andnot_si256, _mm256_cmpgt_epi8, _mm256_loadu_si256,
-            _mm256_or_si256, _mm256_set1_epi8, _mm256_storeu_si256, _mm256_xor_si256,
-        };
-        // Work in unsigned space by biasing with 0x80.
-        let bias = _mm256_set1_epi8(-128i8);
+        use core::arch::x86_64::*;
+        let bias = _mm256_set1_epi8(-128);
+        let unknown = _mm256_set1_epi8(127);
+        let contrast = _mm_set1_epi8(min_contrast as i8);
         for y in 0..h {
             let ty = (y / 4).min(th - 1);
-            let mut x = 0usize;
-            while x + 32 <= w {
-                let mut thr = [0u8; 32];
-                let mut low = [0u8; 32];
-                for i in 0..32 {
-                    let tx = ((x + i) / 4).min(tw - 1);
-                    let idx = ty * tw + tx;
-                    let mn = tmin[idx];
-                    let mx = tmax[idx];
-                    if mx.wrapping_sub(mn) < min_contrast {
-                        low[i] = 1;
-                        thr[i] = 0;
-                    } else {
-                        thr[i] = ((u16::from(mn) + u16::from(mx)) / 2) as u8;
-                    }
-                }
-                // SAFETY: 32-byte loads/stores stay inside the row.
-                let pix =
-                    unsafe { _mm256_loadu_si256(img[y * w + x..].as_ptr().cast::<__m256i>()) };
-                let t = unsafe { _mm256_loadu_si256(thr.as_ptr().cast::<__m256i>()) };
-                let pix_b = _mm256_xor_si256(pix, bias);
-                let t_b = _mm256_xor_si256(t, bias);
-                let gt = _mm256_cmpgt_epi8(pix_b, t_b);
-                let white = _mm256_and_si256(gt, _mm256_set1_epi8(-1));
-                let mut lowv = unsafe { _mm256_loadu_si256(low.as_ptr().cast::<__m256i>()) };
-                lowv = _mm256_cmpgt_epi8(lowv, _mm256_set1_epi8(0));
-                let mid = _mm256_set1_epi8(127);
-                let decided = _mm256_and_si256(white, _mm256_set1_epi8(-1));
-                let mixed = _mm256_or_si256(
-                    _mm256_and_si256(lowv, mid),
-                    _mm256_andnot_si256(lowv, decided),
-                );
-                unsafe {
-                    _mm256_storeu_si256(out[y * w + x..].as_mut_ptr().cast::<__m256i>(), mixed)
+            let mut x = 0;
+            while x + 32 <= w && x / 4 + 8 <= tw {
+                let idx = ty * tw + x / 4;
+                // SAFETY: eight complete tiles and 32 pixels fit the checked rows.
+                let (lo, hi) = unsafe {
+                    (
+                        _mm_loadl_epi64(tmin.as_ptr().add(idx).cast()),
+                        _mm_loadl_epi64(tmax.as_ptr().add(idx).cast()),
+                    )
                 };
+                let delta = _mm_sub_epi8(hi, lo);
+                let valid = _mm_cmpeq_epi8(_mm_max_epu8(delta, contrast), delta);
+                let mask = _mm256_cvtepi8_epi32(valid);
+                let result = if _mm256_testz_si256(mask, mask) != 0 {
+                    unknown
+                } else {
+                    // PAVGB rounds up. Complement both operands and the result
+                    // to round down, then repeat each threshold four times.
+                    let ones = _mm_set1_epi8(-1);
+                    let mid = _mm_xor_si128(
+                        _mm_avg_epu8(_mm_xor_si128(lo, ones), _mm_xor_si128(hi, ones)),
+                        ones,
+                    );
+                    let thr = _mm256_mullo_epi32(
+                        _mm256_cvtepu8_epi32(mid),
+                        _mm256_set1_epi32(0x01010101),
+                    );
+                    // SAFETY: x+32 <= w and the image span was checked.
+                    let px = unsafe { _mm256_loadu_si256(img.as_ptr().add(y * w + x).cast()) };
+                    let white =
+                        _mm256_cmpgt_epi8(_mm256_xor_si256(px, bias), _mm256_xor_si256(thr, bias));
+                    _mm256_blendv_epi8(unknown, white, mask)
+                };
+                // SAFETY: the output has the same checked span as the input.
+                unsafe { _mm256_storeu_si256(out.as_mut_ptr().add(y * w + x).cast(), result) };
                 x += 32;
             }
             while x < w {
@@ -1045,65 +1091,49 @@ mod x86 {
         }
     }
 
-    fn popcnt_bytes_avx2(v: u64) -> u32 {
-        v.count_ones()
-    }
-
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn best_hamming_avx2(
-        rcode: u64,
-        bits_corrected: u8,
-    ) -> Option<(u16, usize, u32)> {
-        let mut dists = [0u32; 4 * TAG36H11_COUNT];
-        fill_hamming_avx2(rcode, &mut dists);
-        select_hamming(&dists, bits_corrected)
+    pub(super) unsafe fn best_hamming_avx2(rcode: u64, radius: u8) -> Option<(u16, usize, u32)> {
+        use core::arch::x86_64::*;
+        let lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+            0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+        ));
+        let mask = _mm256_set1_epi8(15);
+        let limit = _mm256_set1_epi64x(i64::from(radius) + 1);
+        search_hamming::<4>(rcode, radius, |key, codes| {
+            // SAFETY: exactly four u64s, unaligned load.
+            let v = unsafe { _mm256_loadu_si256(codes.as_ptr().cast()) };
+            let x = _mm256_xor_si256(v, _mm256_set1_epi64x(key as i64));
+            let lo = _mm256_shuffle_epi8(lut, _mm256_and_si256(x, mask));
+            let hi = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16::<4>(x), mask));
+            let d = _mm256_sad_epu8(_mm256_add_epi8(lo, hi), _mm256_setzero_si256());
+            _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(limit, d))) as u32
+        })
     }
 
     #[target_feature(enable = "avx512f", enable = "avx512vpopcntdq")]
-    pub(super) unsafe fn best_hamming_avx512(
-        rcode: u64,
-        bits_corrected: u8,
-    ) -> Option<(u16, usize, u32)> {
-        let mut dists = [0u32; 4 * TAG36H11_COUNT];
-        fill_hamming_avx512(rcode, &mut dists);
-        select_hamming(&dists, bits_corrected)
+    pub(super) unsafe fn best_hamming_avx512(rcode: u64, radius: u8) -> Option<(u16, usize, u32)> {
+        use core::arch::x86_64::*;
+        let limit = _mm512_set1_epi64(i64::from(radius));
+        search_hamming::<8>(rcode, radius, |key, codes| {
+            // SAFETY: exactly eight u64s, unaligned load.
+            let v = unsafe { _mm512_loadu_si512(codes.as_ptr().cast()) };
+            let d = _mm512_popcnt_epi64(_mm512_xor_si512(v, _mm512_set1_epi64(key as i64)));
+            u32::from(_mm512_cmple_epi64_mask(d, limit))
+        })
     }
-
-    #[target_feature(enable = "avx2")]
-    fn fill_hamming_avx2(rcode: u64, dists: &mut [u32]) {
-        // AVX2 has no native 64-bit popcount; keep the XOR batched and use scalar popcnt
-        // which LLVM lowers to POPCNT on this host.
-        fill_hamming_scalar(rcode, dists);
-        let _ = popcnt_bytes_avx2;
-    }
-
-    #[target_feature(enable = "avx512f", enable = "avx512vpopcntdq")]
-    fn fill_hamming_avx512(rcode: u64, dists: &mut [u32]) {
-        use core::arch::x86_64::{
-            _mm512_loadu_si512, _mm512_popcnt_epi64, _mm512_set1_epi64, _mm512_storeu_si512,
-            _mm512_xor_si512,
-        };
-        let mut cur = rcode;
-        for rot in 0..4 {
-            let key = _mm512_set1_epi64(cur as i64);
-            let mut id = 0usize;
-            while id + 8 <= TAG36H11_COUNT {
-                // SAFETY: 8 codes are in the table.
-                let codes = unsafe { _mm512_loadu_si512(TAG36H11_CODES[id..].as_ptr().cast()) };
-                let x = _mm512_xor_si512(codes, key);
-                let pc = _mm512_popcnt_epi64(x);
-                let mut tmp = [0u64; 8];
-                unsafe { _mm512_storeu_si512(tmp.as_mut_ptr().cast(), pc) };
-                for k in 0..8 {
-                    dists[rot * TAG36H11_COUNT + id + k] = tmp[k] as u32;
-                }
-                id += 8;
+    // AVX-512 dispatch would otherwise hide the AVX2 path on newer CPUs.
+    #[cfg(test)]
+    #[test]
+    fn avx2_dictionary_matches_scalar() {
+        if has_avx2() {
+            for code in TAG36H11_CODES {
+                let key = rotate90_36(code) ^ 0x101;
+                // SAFETY: checked above.
+                assert_eq!(
+                    unsafe { best_hamming_avx2(key, 2) },
+                    best_hamming_scalar(key, 2)
+                );
             }
-            while id < TAG36H11_COUNT {
-                dists[rot * TAG36H11_COUNT + id] = (cur ^ TAG36H11_CODES[id]).count_ones();
-                id += 1;
-            }
-            cur = rotate90_36(cur);
         }
     }
 }
@@ -1183,19 +1213,17 @@ mod neon {
         rcode: u64,
         bits_corrected: u8,
     ) -> Option<(u16, usize, u32)> {
-        use core::arch::aarch64::{vaddlv_u8, vcnt_u8, vcreate_u8};
-        let mut dists = [0u32; 4 * TAG36H11_COUNT];
-        let mut cur = rcode;
-        for rot in 0..4 {
-            for (id, &code) in TAG36H11_CODES.iter().enumerate().take(TAG36H11_COUNT) {
-                let x = cur ^ code;
-                // SAFETY: NEON is enabled. CNT/ADDLV operate on register values only.
-                let v = unsafe { vcreate_u8(x) };
-                dists[rot * TAG36H11_COUNT + id] = unsafe { vaddlv_u8(vcnt_u8(v)) as u32 };
+        use core::arch::aarch64::*;
+        search_hamming::<2>(rcode, bits_corrected, |key, codes| {
+            // SAFETY: NEON is enabled, codes contains two u64s.
+            unsafe {
+                let x = veorq_u64(vld1q_u64(codes.as_ptr()), vdupq_n_u64(key));
+                let pc = vcntq_u8(vreinterpretq_u8_u64(x));
+                let d = vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(pc)));
+                let ok = vcleq_u64(d, vdupq_n_u64(u64::from(bits_corrected)));
+                ((vgetq_lane_u64::<0>(ok) & 1) | (vgetq_lane_u64::<1>(ok) & 2)) as u32
             }
-            cur = rotate90_36(cur);
-        }
-        select_hamming(&dists, bits_corrected)
+        })
     }
 }
 
@@ -1204,7 +1232,7 @@ mod wasm {
     use super::*;
 
     pub(super) fn decimate_2x2_simd128(gray: &[u8], w: usize, h: usize, out: &mut [u8]) {
-        use core::arch::wasm32::{v128_load, v128_store};
+        use core::arch::wasm32::*;
         let dw = w / 2;
         let dh = h / 2;
         for y in 0..dh {
@@ -1213,17 +1241,14 @@ mod wasm {
                 // SAFETY: 16 source bytes fit in each row. wasm loads may be unaligned.
                 let a = unsafe { v128_load(gray[(y * 2) * w + x * 2..].as_ptr().cast()) };
                 let b = unsafe { v128_load(gray[(y * 2 + 1) * w + x * 2..].as_ptr().cast()) };
-                let mut lanes = [0u8; 16];
-                unsafe { v128_store(lanes.as_mut_ptr().cast(), a) };
-                let mut lanes_b = [0u8; 16];
-                unsafe { v128_store(lanes_b.as_mut_ptr().cast(), b) };
-                for k in 0..8 {
-                    let s = u16::from(lanes[k * 2])
-                        + u16::from(lanes[k * 2 + 1])
-                        + u16::from(lanes_b[k * 2])
-                        + u16::from(lanes_b[k * 2 + 1]);
-                    out[y * dw + x + k] = (s >> 2) as u8;
-                }
+                let sum = u16x8_add(
+                    u16x8_extadd_pairwise_u8x16(a),
+                    u16x8_extadd_pairwise_u8x16(b),
+                );
+                let avg = u16x8_shr(sum, 2);
+                let packed = u8x16_narrow_i16x8(avg, avg);
+                out[y * dw + x..y * dw + x + 8]
+                    .copy_from_slice(&u64x2_extract_lane::<0>(packed).to_le_bytes());
                 x += 8;
             }
             while x < dw {
@@ -1267,24 +1292,20 @@ mod wasm {
         rcode: u64,
         bits_corrected: u8,
     ) -> Option<(u16, usize, u32)> {
-        use core::arch::wasm32::u8x16_popcnt;
-        let mut dists = [0u32; 4 * TAG36H11_COUNT];
-        let mut cur = rcode;
-        for rot in 0..4 {
-            for (id, &code) in TAG36H11_CODES.iter().enumerate().take(TAG36H11_COUNT) {
-                let x = cur ^ code;
-                let bytes = x.to_le_bytes();
-                let mut lanes = [0u8; 16];
-                lanes[..8].copy_from_slice(&bytes);
-                // SAFETY: 16-byte register constructed from local bytes.
-                let v = unsafe { core::arch::wasm32::v128_load(lanes.as_ptr().cast()) };
-                let pc = u8x16_popcnt(v);
-                let mut outb = [0u8; 16];
-                unsafe { core::arch::wasm32::v128_store(outb.as_mut_ptr().cast(), pc) };
-                dists[rot * TAG36H11_COUNT + id] = outb.iter().map(|&b| u32::from(b)).sum();
-            }
-            cur = rotate90_36(cur);
-        }
-        select_hamming(&dists, bits_corrected)
+        use core::arch::wasm32::*;
+        search_hamming::<2>(rcode, bits_corrected, |key, codes| {
+            // SAFETY: the two-code block holds 16 readable bytes.
+            let v = unsafe { v128_load(codes.as_ptr().cast()) };
+            let pc = u8x16_popcnt(v128_xor(v, u64x2_splat(key)));
+            let pairs = u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(pc));
+            let d = i64x2_add(
+                v128_and(pairs, u64x2_splat(0xffffffff)),
+                u64x2_shr(pairs, 32),
+            );
+            u32::from(i64x2_bitmask(i64x2_le(
+                d,
+                i64x2_splat(i64::from(bits_corrected)),
+            )))
+        })
     }
 }

@@ -10,7 +10,7 @@
 //!    bilinear black/white threshold models, and `tag36h11` Hamming decoding.
 
 use alloc::vec::Vec;
-use libm::{atan2, fabs, floor, sqrt};
+use libm::{atan2, fabs, sqrt};
 
 use crate::error::TagError;
 use crate::linalg::{cross3, project_homography, solve_homography_4pt, solve_linear, Mat3};
@@ -40,7 +40,9 @@ pub struct Detector {
     uf_parent: Vec<u32>,
     uf_rank: Vec<u8>,
     edges: Vec<EdgeRecord>,
-    left_eq: Vec<u8>,
+    run_ends: Vec<usize>,
+    prev_runs: Vec<Run>,
+    runs: Vec<Run>,
     quad_pts: Vec<[f64; 2]>,
     quad_ordered: Vec<(f64, f64, [f64; 2])>,
     quad_pref: Vec<Moment>,
@@ -48,6 +50,29 @@ pub struct Detector {
     quad_err_s: Vec<f64>,
     quad_peaks: Vec<(usize, f64)>,
     quad_filtered: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct Run {
+    start: usize,
+    end: usize,
+    label: u32,
+    color: u8,
+}
+
+impl Run {
+    fn edge(self, other: Self, x2: usize, y2: usize) -> EdgeRecord {
+        let (dark, light) = if self.color == 0 {
+            (self.label, other.label)
+        } else {
+            (other.label, self.label)
+        };
+        EdgeRecord {
+            key: (u64::from(dark) << 32) | u64::from(light),
+            x2: x2 as u16,
+            y2: y2 as u16,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -80,7 +105,9 @@ impl Detector {
             uf_parent: Vec::new(),
             uf_rank: Vec::new(),
             edges: Vec::new(),
-            left_eq: Vec::new(),
+            run_ends: Vec::new(),
+            prev_runs: Vec::new(),
+            runs: Vec::new(),
             quad_pts: Vec::new(),
             quad_ordered: Vec::new(),
             quad_pref: Vec::new(),
@@ -120,7 +147,6 @@ impl Detector {
         let (qw, qh, scale) = if use_decim {
             let dw = (width / 2) as usize;
             let dh = (height / 2) as usize;
-            self.decim_buf.clear();
             self.decim_buf.resize(dw * dh, 0);
             crate::simd::decimate_2x2(gray, width as usize, height as usize, &mut self.decim_buf);
             (dw, dh, 2.0_f64)
@@ -209,7 +235,7 @@ impl Detector {
         }
 
         // Deterministic output ordering (id ascending, then top-left pixel coordinates).
-        detections.sort_by(|a, b| {
+        detections.sort_unstable_by(|a, b| {
             a.id.cmp(&b.id)
                 .then_with(|| a.corners_px[0][1].total_cmp(&b.corners_px[0][1]))
                 .then_with(|| a.corners_px[0][0].total_cmp(&b.corners_px[0][0]))
@@ -221,39 +247,36 @@ impl Detector {
         let img = img_opt.unwrap_or(&self.decim_buf);
         let tw = w / 4;
         let th = h / 4;
-        self.thresh_buf.clear();
         self.thresh_buf.resize(w * h, 127);
         if tw == 0 || th == 0 {
             return;
         }
         let tiles = tw * th;
-        self.tile_min.clear();
         self.tile_min.resize(tiles, 255);
-        self.tile_max.clear();
         self.tile_max.resize(tiles, 0);
         crate::simd::tile_minmax(img, w, tw, th, &mut self.tile_min, &mut self.tile_max);
-        self.tile_min_s.clear();
         self.tile_min_s.resize(tiles, 255);
-        self.tile_max_s.clear();
         self.tile_max_s.resize(tiles, 0);
+        // Contiguous spans let LLVM vectorize the 3x3 reduction. At borders
+        // repeated neighbours do not affect either extremum.
         for ty in 0..th {
-            let y0 = ty.saturating_sub(1);
-            let y1 = (ty + 1).min(th - 1);
-            for tx in 0..tw {
-                let x0 = tx.saturating_sub(1);
-                let x1 = (tx + 1).min(tw - 1);
-                let mut mn = 255u8;
-                let mut mx = 0u8;
-                for ny in y0..=y1 {
-                    for nx in x0..=x1 {
-                        let idx = ny * tw + nx;
-                        mn = mn.min(self.tile_min[idx]);
-                        mx = mx.max(self.tile_max[idx]);
-                    }
+            let at = ty * tw;
+            let lo = &mut self.tile_min_s[at..at + tw];
+            let hi = &mut self.tile_max_s[at..at + tw];
+            lo.copy_from_slice(&self.tile_min[at..at + tw]);
+            hi.copy_from_slice(&self.tile_max[at..at + tw]);
+            for ny in ty.saturating_sub(1)..=(ty + 1).min(th - 1) {
+                let src_lo = &self.tile_min[ny * tw..(ny + 1) * tw];
+                let src_hi = &self.tile_max[ny * tw..(ny + 1) * tw];
+                for x in 1..tw - 1 {
+                    lo[x] = lo[x].min(src_lo[x - 1].min(src_lo[x]).min(src_lo[x + 1]));
+                    hi[x] = hi[x].max(src_hi[x - 1].max(src_hi[x]).max(src_hi[x + 1]));
                 }
-                let idx = ty * tw + tx;
-                self.tile_min_s[idx] = mn;
-                self.tile_max_s[idx] = mx;
+                for x in [0, tw - 1] {
+                    let other = if x == 0 { 1.min(tw - 1) } else { x - 1 };
+                    lo[x] = lo[x].min(src_lo[x]).min(src_lo[other]);
+                    hi[x] = hi[x].max(src_hi[x]).max(src_hi[other]);
+                }
             }
         }
 
@@ -271,73 +294,84 @@ impl Detector {
     }
 
     fn build_components_and_edges(&mut self, w: usize, h: usize) {
-        let n = w * h;
         self.uf_parent.clear();
-        self.uf_parent.extend(0..(n as u32));
         self.uf_rank.clear();
-        self.uf_rank.resize(n, 0);
-        self.left_eq.clear();
-        self.left_eq.resize(n, 0);
-        crate::simd::left_equal_mask(&self.thresh_buf, w, h, &mut self.left_eq);
-
-        for y in 0..h {
-            let row = y * w;
-            for x in 0..w {
-                let idx = row + x;
-                let v = self.thresh_buf[idx];
-                if v == 127 {
-                    continue;
-                }
-                if x > 0 && self.left_eq[idx] != 0 {
-                    uf_union(
-                        &mut self.uf_parent,
-                        &mut self.uf_rank,
-                        idx as u32,
-                        (idx - 1) as u32,
-                    );
-                }
-                if y > 0 && self.thresh_buf[idx - w] == v {
-                    uf_union(
-                        &mut self.uf_parent,
-                        &mut self.uf_rank,
-                        idx as u32,
-                        (idx - w) as u32,
-                    );
-                }
-            }
-        }
-
         self.edges.clear();
-        let dirs: [(isize, isize); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+        self.prev_runs.clear();
         for y in 0..h {
-            let row = y * w;
-            for x in 0..w {
-                let idx = row + x;
-                if self.thresh_buf[idx] != 0 {
+            let row = &self.thresh_buf[y * w..(y + 1) * w];
+            crate::simd::run_ends(row, &mut self.run_ends);
+            self.runs.clear();
+            let mut first = 0;
+            let mut start = 0;
+            for &end in &self.run_ends {
+                let color = row[start];
+                let left = start;
+                start = end;
+                if color == 127 {
                     continue;
                 }
-                let dark_root = uf_find(&mut self.uf_parent, idx as u32);
-                for &(dx, dy) in &dirs {
-                    let nx = x as isize + dx;
-                    let ny = y as isize + dy;
-                    if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
-                        continue;
+                // At most one label per pixel, bounded by MAX_LABELS.
+                let label = self.uf_parent.len() as u32;
+                self.uf_parent.push(label);
+                self.uf_rank.push(0);
+                let run = Run {
+                    start: left,
+                    end,
+                    label,
+                    color,
+                };
+                if let Some(&prev) = self.runs.last() {
+                    if prev.end == left {
+                        self.edges.push(run.edge(prev, 2 * left, 2 * y + 1));
                     }
-                    let nidx = (ny as usize) * w + (nx as usize);
-                    if self.thresh_buf[nidx] != 255 {
-                        continue;
-                    }
-                    let light_root = uf_find(&mut self.uf_parent, nidx as u32);
-                    // Pixel (x, y) center is (x + 0.5, y + 0.5); edge midpoint is shifted by 0.5*(dx, dy).
-                    // Multiply by 2 to store exact half-pixel integer coordinates.
-                    let x2 = (2 * x as isize + 1 + dx) as u16;
-                    let y2 = (2 * y as isize + 1 + dy) as u16;
-                    let key = ((u64::from(dark_root)) << 32) | u64::from(light_root);
-                    self.edges.push(EdgeRecord { key, x2, y2 });
                 }
+                // Only overlapping runs are 4-connected. Record each boundary
+                // once, at its exact midpoint in half-pixel units.
+                while first < self.prev_runs.len() && self.prev_runs[first].end <= left {
+                    first += 1;
+                }
+                for &above in &self.prev_runs[first..] {
+                    if above.start >= end {
+                        break;
+                    }
+                    if above.color == color {
+                        uf_union(&mut self.uf_parent, &mut self.uf_rank, label, above.label);
+                    } else {
+                        for x in left.max(above.start)..end.min(above.end) {
+                            self.edges.push(run.edge(above, 2 * x + 1, 2 * y));
+                        }
+                    }
+                }
+                self.runs.push(run);
             }
+            core::mem::swap(&mut self.prev_runs, &mut self.runs);
+        }
+        // Later rows can join components whose boundary we already recorded.
+        for edge in &mut self.edges {
+            let dark = uf_find(&mut self.uf_parent, (edge.key >> 32) as u32);
+            let light = uf_find(&mut self.uf_parent, edge.key as u32);
+            edge.key = (u64::from(dark) << 32) | u64::from(light);
         }
     }
+}
+
+#[test]
+fn later_run_joins_dark_regions_across_a_vector_boundary() {
+    // At x=32 a white pixel splits a dark run. The next row joins its
+    // two halves. An unknown gap must keep the last pair separate.
+    let mut detector = Detector::new(DetectConfig::default()).unwrap();
+    detector.thresh_buf.resize(37 * 2, 127);
+    detector.thresh_buf[31..37].copy_from_slice(&[0, 255, 0, 127, 255, 0]);
+    detector.thresh_buf[37 + 31..37 + 34].fill(0);
+    detector.build_components_and_edges(37, 2);
+    let edges = &mut detector.edges;
+    edges.sort_unstable_by_key(|e| e.x2);
+    let points: Vec<_> = edges.iter().map(|e| (e.x2, e.y2)).collect();
+    assert_eq!(points, [(64, 1), (65, 2), (66, 1), (72, 1)]);
+    assert_eq!(edges[0].key, edges[1].key);
+    assert_eq!(edges[0].key, edges[2].key);
+    assert_ne!(edges[0].key, edges[3].key);
 }
 
 #[inline]
@@ -486,7 +520,7 @@ fn fit_quad(
         let dy = p[1] - cy;
         ordered.push((atan2(dy, dx), dx * dx + dy * dy, p));
     }
-    ordered.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    ordered.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
 
     // Build circular prefix sums of length 2*n + 1.
     pref.clear();
@@ -520,16 +554,20 @@ fn fit_quad(
     }
 
     let smooth_r = (n / 80).clamp(1, 12);
-    err_s.clear();
+    // Pad the circular window once. Accumulate across adjacent centers
+    // in parallel, preserving the original summation order for every center.
+    err.extend_from_within(..2 * smooth_r);
     err_s.resize(n, 0.0);
-    let inv_w = 1.0 / (2 * smooth_r + 1) as f64;
-    for (i, out) in err_s.iter_mut().enumerate() {
-        let mut s = 0.0;
-        for d in -(smooth_r as isize)..=(smooth_r as isize) {
-            let idx = (i as isize + d).rem_euclid(n as isize) as usize;
-            s += err[idx];
+    err_s.fill(0.0);
+    for d in 0..=2 * smooth_r {
+        for (sum, &v) in err_s.iter_mut().zip(&err[d..d + n]) {
+            *sum += v;
         }
-        *out = s * inv_w;
+    }
+    err_s.rotate_right(smooth_r);
+    let inv_w = 1.0 / (2 * smooth_r + 1) as f64;
+    for v in err_s.iter_mut() {
+        *v *= inv_w;
     }
 
     let max_e = err_s.iter().copied().fold(0.0_f64, f64::max);
@@ -572,7 +610,7 @@ fn fit_quad(
     }
 
     // Keep at most 10 strongest peaks, then suppress close duplicates keeping strongest.
-    peaks.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    peaks.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     filtered.clear();
     let min_gap = (n / 20).max(4);
     for &(idx, _) in peaks.iter() {
@@ -712,8 +750,8 @@ fn sample_bilinear(img: &[u8], w: usize, h: usize, x: f64, y: f64) -> Option<f64
     if fx < 0.0 || fy < 0.0 || fx > (w - 1) as f64 || fy > (h - 1) as f64 {
         return None;
     }
-    let x0 = floor(fx) as usize;
-    let y0 = floor(fy) as usize;
+    let x0 = fx as usize;
+    let y0 = fy as usize;
     let x1 = (x0 + 1).min(w - 1);
     let y1 = (y0 + 1).min(h - 1);
     let tx = fx - x0 as f64;
@@ -725,6 +763,27 @@ fn sample_bilinear(img: &[u8], w: usize, h: usize, x: f64, y: f64) -> Option<f64
     let top = i00 + (i10 - i00) * tx;
     let bot = i01 + (i11 - i01) * tx;
     Some(top + (bot - top) * ty)
+}
+
+#[inline]
+fn gradient_moments(profile: [f64; 8]) -> (f64, f64) {
+    // Separate independent lanes from the ordered reduction to allow SIMD
+    // without reassociating floating-point sums.
+    let weights: [f64; 7] = core::array::from_fn(|i| {
+        let g = profile[i + 1] - profile[i];
+        if g > 1.0 {
+            g * g
+        } else {
+            0.0
+        }
+    });
+    let mut sum = 0.0;
+    let mut moment = 0.0;
+    for (i, w) in weights.into_iter().enumerate() {
+        sum += w;
+        moment += w * (i as f64 - 3.0);
+    }
+    (sum, moment)
 }
 
 fn refine_corners_fullres(
@@ -753,21 +812,13 @@ fn refine_corners_fullres(
             let t = 0.15 + 0.70 * (k as f64 + 0.5) / (samples as f64);
             let bx = p0[0] + dx * t;
             let by = p0[1] + dy * t;
-            let mut wsum = 0.0;
-            let mut dsum = 0.0;
-            for step in -3..=3 {
-                let d = step as f64;
-                let a = sample_bilinear(img, w, h, bx + nx * (d - 0.5), by + ny * (d - 0.5));
-                let b = sample_bilinear(img, w, h, bx + nx * (d + 0.5), by + ny * (d + 0.5));
-                if let (Some(va), Some(vb)) = (a, b) {
-                    let g = (vb - va).max(0.0);
-                    let g2 = g * g;
-                    if g2 > 1.0 {
-                        wsum += g2;
-                        dsum += g2 * d;
-                    }
-                }
-            }
+            // Eight bilinear samples give seven adjacent gradients. Missing
+            // endpoints fail the positive-gradient comparison on either side.
+            let profile: [f64; 8] = core::array::from_fn(|i| {
+                let d = i as f64 - 3.5;
+                sample_bilinear(img, w, h, bx + nx * d, by + ny * d).unwrap_or(f64::NAN)
+            });
+            let (wsum, dsum) = gradient_moments(profile);
             if wsum > 10.0 {
                 let off = (dsum / wsum).clamp(-2.5, 2.5);
                 let ex = bx + nx * off;
@@ -858,8 +909,10 @@ fn decode_quad(
     let nb = TAG36H11_WIDTH_AT_BORDER as f64;
     let to_norm = |c: f64| -> f64 { 2.0 * (c / nb - 0.5) };
 
-    let mut white_samples: Vec<(f64, f64, f64)> = Vec::with_capacity(32);
-    let mut black_samples: Vec<(f64, f64, f64)> = Vec::with_capacity(32);
+    let mut white_samples = [(0.0, 0.0, 0.0); 32];
+    let mut white_count = 0;
+    let mut black_samples = [(0.0, 0.0, 0.0); 32];
+    let mut black_count = 0;
     let mut white_sum = 0.0;
     let mut black_sum = 0.0;
 
@@ -875,7 +928,8 @@ fn decode_quad(
         for (tx, ty) in wpts {
             if let Some(px) = project_homography(&hom, tx, ty) {
                 if let Some(v) = sample_bilinear(img, w, h, px[0], px[1]) {
-                    white_samples.push((tx, ty, v));
+                    white_samples[white_count] = (tx, ty, v);
+                    white_count += 1;
                     white_sum += v;
                 }
             }
@@ -889,24 +943,25 @@ fn decode_quad(
         for (tx, ty) in bpts {
             if let Some(px) = project_homography(&hom, tx, ty) {
                 if let Some(v) = sample_bilinear(img, w, h, px[0], px[1]) {
-                    black_samples.push((tx, ty, v));
+                    black_samples[black_count] = (tx, ty, v);
+                    black_count += 1;
                     black_sum += v;
                 }
             }
         }
     }
 
-    if white_samples.len() < 12 || black_samples.len() < 12 {
+    if white_count < 12 || black_count < 12 {
         return None;
     }
-    let white_mean = white_sum / white_samples.len() as f64;
-    let black_mean = black_sum / black_samples.len() as f64;
+    let white_mean = white_sum / white_count as f64;
+    let black_mean = black_sum / black_count as f64;
     if white_mean - black_mean < f64::from(min_contrast.max(5)) {
         return None;
     }
 
-    let wm = PlaneModel::fit(&white_samples)?;
-    let bm = PlaneModel::fit(&black_samples)?;
+    let wm = PlaneModel::fit(&white_samples[..white_count])?;
+    let bm = PlaneModel::fit(&black_samples[..black_count])?;
 
     let mut rcode = 0u64;
     let mut min_margin = f64::INFINITY;
