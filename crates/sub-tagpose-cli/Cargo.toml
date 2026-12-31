@@ -16,9 +16,10 @@ name = "sub-tagpose"
 path = "src/main.rs"
 
 [features]
-default = ["simd", "parallel"]
-simd = ["sub-tagpose-core/simd"]
-parallel = ["sub-tagpose-core/parallel"]
+default = ["std", "simd", "parallel"]
+std = ["sub-tagpose-core/std"]
+simd = ["std", "sub-tagpose-core/simd"]
+parallel = ["std", "sub-tagpose-core/parallel"]
 
 [dependencies]
 sub-tagpose-core = { path = "../sub-tagpose-core", features = ["std"] }

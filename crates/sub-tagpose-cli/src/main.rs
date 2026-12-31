@@ -8,9 +8,9 @@ use std::time::Instant;
 use sub_tagpose_core::detector::render_tag36h11;
 use sub_tagpose_core::linalg::{add3, mat3_mul_vec, so3_exp};
 use sub_tagpose_core::{
-    align_se3_huber, decode_tgp1, encode_tgp1, solve_planar_pose, tag_object_corners, AlignConfig,
-    CameraIntrinsics, DetectConfig, Detector, PoseCorrespondence, Se3, TagBundle, TagFamily,
-    WirePose,
+    align_se3_huber, crc32c, decode_tgp1, encode_tgp1, simd_backend_name, solve_planar_pose,
+    tag_object_corners, AlignConfig, CameraIntrinsics, DetectConfig, Detector, PoseCorrespondence,
+    Se3, TagBundle, TagFamily, WirePose,
 };
 
 fn read_pgm_p5(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
@@ -322,21 +322,37 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_bench() -> Result<(), String> {
+fn time_detect(
+    det: &mut Detector,
+    buf: &[u8],
+    w: u32,
+    h: u32,
+    frames: u32,
+) -> Result<(f64, usize), String> {
+    let t0 = Instant::now();
+    let mut total_tags = 0usize;
+    for _ in 0..frames {
+        let found = det.detect_gray(buf, w, h).map_err(|e| e.to_string())?;
+        total_tags += found.len();
+    }
+    Ok((
+        t0.elapsed().as_secs_f64() * 1e3 / f64::from(frames),
+        total_tags,
+    ))
+}
+
+fn cmd_bench(args: &[String]) -> Result<(), String> {
+    let json = args.iter().any(|a| a == "--json");
+    if args.iter().any(|a| a != "--json") {
+        return Err("usage: sub-tagpose bench [--json]".into());
+    }
+
     let (w, h) = (1920u32, 1080u32);
     let mut buf = vec![240u8; (w * h) as usize];
     render_tag36h11(&mut buf, w, h, 0, [(w - 337) / 2, (h - 337) / 2], 337, 0)
         .map_err(|e| e.to_string())?;
     let mut det = Detector::new(DetectConfig::default()).map_err(|e| e.to_string())?;
-
-    let frames = 10u32;
-    let t0 = Instant::now();
-    let mut total_tags = 0usize;
-    for _ in 0..frames {
-        let found = det.detect_gray(&buf, w, h).map_err(|e| e.to_string())?;
-        total_tags += found.len();
-    }
-    let dt = t0.elapsed().as_secs_f64() * 1e3 / f64::from(frames);
+    let (dt, total_tags) = time_detect(&mut det, &buf, w, h, 10)?;
     println!("bench detect 1920x1080 (decimate=2, 337px): {dt:.2} ms/frame (tags={total_tags})");
 
     let intr = CameraIntrinsics {
@@ -366,10 +382,87 @@ fn cmd_bench() -> Result<(), String> {
         rmse_acc += f64::from(est.reproj_rmse_px);
     }
     let dt_pnp = t1.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
-    println!(
-        "bench PnP-ProCay78: {dt_pnp:.2} us/tag (mean_rmse={:.4} px)",
-        rmse_acc / f64::from(iters)
-    );
+    let mean_rmse = rmse_acc / f64::from(iters);
+    println!("bench PnP-ProCay78: {dt_pnp:.2} us/tag (mean_rmse={mean_rmse:.4} px)");
+
+    // Extra cases: CRC, multi-tag, decimate=1, 4K, alignment.
+    let crc_buf: Vec<u8> = (0..1_048_576).map(|i| (i * 73) as u8).collect();
+    let tcrc = Instant::now();
+    let mut crc_acc = 0u32;
+    for _ in 0..8 {
+        crc_acc ^= crc32c(&crc_buf);
+    }
+    let dt_crc = tcrc.elapsed().as_secs_f64() * 1e3 / 8.0;
+    println!("bench crc32c 1MiB: {dt_crc:.2} ms (crc={crc_acc:#010x})");
+
+    let mut multi = vec![240u8; (w * h) as usize];
+    render_tag36h11(&mut multi, w, h, 3, [120, 120], 180, 0).map_err(|e| e.to_string())?;
+    render_tag36h11(&mut multi, w, h, 7, [900, 400], 220, 2).map_err(|e| e.to_string())?;
+    render_tag36h11(&mut multi, w, h, 11, [1500, 700], 160, 1).map_err(|e| e.to_string())?;
+    let (dt_multi, tags_multi) = time_detect(&mut det, &multi, w, h, 8)?;
+    println!("bench detect 1920x1080 multi-tag: {dt_multi:.2} ms/frame (tags={tags_multi})");
+
+    let mut det1 = Detector::new(DetectConfig {
+        decimate: 1,
+        ..DetectConfig::default()
+    })
+    .map_err(|e| e.to_string())?;
+    let (dt_d1, tags_d1) = time_detect(&mut det1, &buf, w, h, 6)?;
+    println!("bench detect 1920x1080 (decimate=1, 337px): {dt_d1:.2} ms/frame (tags={tags_d1})");
+
+    let (w4, h4) = (3840u32, 2160u32);
+    let mut buf4 = vec![240u8; (w4 * h4) as usize];
+    render_tag36h11(
+        &mut buf4,
+        w4,
+        h4,
+        0,
+        [(w4 - 337) / 2, (h4 - 337) / 2],
+        337,
+        0,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut det4 = Detector::new(DetectConfig::default()).map_err(|e| e.to_string())?;
+    let (dt_4k, tags_4k) = time_detect(&mut det4, &buf4, w4, h4, 4)?;
+    println!("bench detect 3840x2160 (decimate=2, 337px): {dt_4k:.2} ms/frame (tags={tags_4k})");
+
+    let pts = [
+        [0.0_f64, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 1.0, 0.2],
+        [-0.4, 0.7, 0.5],
+    ];
+    let r_al = so3_exp([0.04, -0.08, 0.2]);
+    let t_al = [0.3, -0.15, 0.5];
+    let corrs: Vec<PoseCorrespondence> = pts
+        .iter()
+        .map(|&p| {
+            let d = add3(mat3_mul_vec(&r_al, p), t_al);
+            PoseCorrespondence {
+                src_m: [p[0] as f32, p[1] as f32, p[2] as f32],
+                dst_m: [d[0] as f32, d[1] as f32, d[2] as f32],
+                weight: 1.0,
+            }
+        })
+        .collect();
+    let tal = Instant::now();
+    let mut align_ok = 0u32;
+    for _ in 0..200 {
+        if align_se3_huber(&corrs, &Se3::default(), &AlignConfig::default()).is_ok() {
+            align_ok += 1;
+        }
+    }
+    let dt_align = tal.elapsed().as_secs_f64() * 1e6 / 200.0;
+    println!("bench align_se3_huber: {dt_align:.2} us/solve (ok={align_ok})");
+
+    if json {
+        println!(
+            "{{\"backend\":\"{}\",\"detect_1080_dec2_ms\":{dt:.4},\"detect_1080_tags\":{total_tags},\"pnp_us\":{dt_pnp:.4},\"pnp_rmse\":{mean_rmse:.6},\"crc32c_1mib_ms\":{dt_crc:.4},\"detect_multi_ms\":{dt_multi:.4},\"detect_1080_dec1_ms\":{dt_d1:.4},\"detect_4k_ms\":{dt_4k:.4},\"align_us\":{dt_align:.4}}}",
+            simd_backend_name()
+        );
+    }
     Ok(())
 }
 
@@ -380,7 +473,7 @@ fn main() -> ExitCode {
         Some("pose") => cmd_pose(),
         Some("align") => cmd_align(),
         Some("verify") => cmd_verify(&args[1..]),
-        Some("bench") => cmd_bench(),
+        Some("bench") => cmd_bench(&args[1..]),
         _ => {
             eprintln!("usage: sub-tagpose <detect|pose|align|verify|bench> [options]");
             return ExitCode::from(2);

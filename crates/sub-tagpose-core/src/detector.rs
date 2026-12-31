@@ -9,14 +9,13 @@
 //! 5. Full-resolution normal-gradient sub-pixel edge refinement, Hartley DLT homography,
 //!    bilinear black/white threshold models, and `tag36h11` Hamming decoding.
 
-use alloc::vec;
 use alloc::vec::Vec;
 use libm::{atan2, fabs, floor, sqrt};
 
 use crate::error::TagError;
 use crate::linalg::{cross3, project_homography, solve_homography_4pt, solve_linear, Mat3};
 use crate::tag36h11_codes::{
-    rotate90_36, TAG36H11_BITS, TAG36H11_BIT_X, TAG36H11_BIT_Y, TAG36H11_CODES, TAG36H11_COUNT,
+    TAG36H11_BITS, TAG36H11_BIT_X, TAG36H11_BIT_Y, TAG36H11_CODES, TAG36H11_COUNT,
     TAG36H11_WIDTH_AT_BORDER,
 };
 use crate::types::{DetectConfig, Detection, TagFamily};
@@ -41,6 +40,14 @@ pub struct Detector {
     uf_parent: Vec<u32>,
     uf_rank: Vec<u8>,
     edges: Vec<EdgeRecord>,
+    left_eq: Vec<u8>,
+    quad_pts: Vec<[f64; 2]>,
+    quad_ordered: Vec<(f64, f64, [f64; 2])>,
+    quad_pref: Vec<Moment>,
+    quad_err: Vec<f64>,
+    quad_err_s: Vec<f64>,
+    quad_peaks: Vec<(usize, f64)>,
+    quad_filtered: Vec<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -73,6 +80,14 @@ impl Detector {
             uf_parent: Vec::new(),
             uf_rank: Vec::new(),
             edges: Vec::new(),
+            left_eq: Vec::new(),
+            quad_pts: Vec::new(),
+            quad_ordered: Vec::new(),
+            quad_pref: Vec::new(),
+            quad_err: Vec::new(),
+            quad_err_s: Vec::new(),
+            quad_peaks: Vec::new(),
+            quad_filtered: Vec::new(),
         })
     }
 
@@ -106,19 +121,8 @@ impl Detector {
             let dw = (width / 2) as usize;
             let dh = (height / 2) as usize;
             self.decim_buf.clear();
-            self.decim_buf.reserve(dw * dh);
-            let fw = width as usize;
-            for y in 0..dh {
-                let r0 = &gray[(y * 2) * fw..];
-                let r1 = &gray[(y * 2 + 1) * fw..];
-                for x in 0..dw {
-                    let s = u16::from(r0[x * 2])
-                        + u16::from(r0[x * 2 + 1])
-                        + u16::from(r1[x * 2])
-                        + u16::from(r1[x * 2 + 1]);
-                    self.decim_buf.push((s >> 2) as u8);
-                }
-            }
+            self.decim_buf.resize(dw * dh, 0);
+            crate::simd::decimate_2x2(gray, width as usize, height as usize, &mut self.decim_buf);
             (dw, dh, 2.0_f64)
         } else {
             (width as usize, height as usize, 1.0_f64)
@@ -137,7 +141,6 @@ impl Detector {
         self.edges.sort_unstable_by_key(|e| e.key);
 
         let mut start = 0;
-        let mut pts: Vec<[f64; 2]> = Vec::new();
         while start < self.edges.len() {
             let key = self.edges[start].key;
             let mut end = start + 1;
@@ -159,12 +162,21 @@ impl Detector {
                 let bw = f64::from(max_x - min_x) * 0.5 * scale;
                 let bh = f64::from(max_y - min_y) * 0.5 * scale;
                 if bw >= 7.0 && bh >= 7.0 {
-                    pts.clear();
-                    pts.reserve(count);
+                    self.quad_pts.clear();
+                    self.quad_pts.reserve(count);
                     for e in &self.edges[start..end] {
-                        pts.push([f64::from(e.x2) * 0.5 * scale, f64::from(e.y2) * 0.5 * scale]);
+                        self.quad_pts
+                            .push([f64::from(e.x2) * 0.5 * scale, f64::from(e.y2) * 0.5 * scale]);
                     }
-                    if let Some(mut corners) = fit_quad(&pts) {
+                    if let Some(mut corners) = fit_quad(
+                        &self.quad_pts,
+                        &mut self.quad_ordered,
+                        &mut self.quad_pref,
+                        &mut self.quad_err,
+                        &mut self.quad_err_s,
+                        &mut self.quad_peaks,
+                        &mut self.quad_filtered,
+                    ) {
                         corners = ensure_clockwise(corners);
                         if let Some(refined) =
                             refine_corners_fullres(gray, width as usize, height as usize, corners)
@@ -219,22 +231,7 @@ impl Detector {
         self.tile_min.resize(tiles, 255);
         self.tile_max.clear();
         self.tile_max.resize(tiles, 0);
-        for ty in 0..th {
-            for tx in 0..tw {
-                let mut mn = 255u8;
-                let mut mx = 0u8;
-                for dy in 0..4 {
-                    let row = &img[(ty * 4 + dy) * w + tx * 4..][..4];
-                    for &p in row {
-                        mn = mn.min(p);
-                        mx = mx.max(p);
-                    }
-                }
-                let idx = ty * tw + tx;
-                self.tile_min[idx] = mn;
-                self.tile_max[idx] = mx;
-            }
-        }
+        crate::simd::tile_minmax(img, w, tw, th, &mut self.tile_min, &mut self.tile_max);
         self.tile_min_s.clear();
         self.tile_min_s.resize(tiles, 255);
         self.tile_max_s.clear();
@@ -260,24 +257,17 @@ impl Detector {
             }
         }
 
-        let min_c = self.cfg.min_contrast;
-        for y in 0..h {
-            let ty = (y / 4).min(th - 1);
-            let row_in = &img[y * w..(y + 1) * w];
-            let row_out = &mut self.thresh_buf[y * w..(y + 1) * w];
-            for x in 0..w {
-                let tx = (x / 4).min(tw - 1);
-                let idx = ty * tw + tx;
-                let mn = self.tile_min_s[idx];
-                let mx = self.tile_max_s[idx];
-                if mx - mn < min_c {
-                    row_out[x] = 127;
-                } else {
-                    let t = (u16::from(mn) + u16::from(mx)) / 2;
-                    row_out[x] = if u16::from(row_in[x]) > t { 255 } else { 0 };
-                }
-            }
-        }
+        crate::simd::threshold_mask(
+            img,
+            w,
+            h,
+            tw,
+            th,
+            &self.tile_min_s,
+            &self.tile_max_s,
+            self.cfg.min_contrast,
+            &mut self.thresh_buf,
+        );
     }
 
     fn build_components_and_edges(&mut self, w: usize, h: usize) {
@@ -286,6 +276,9 @@ impl Detector {
         self.uf_parent.extend(0..(n as u32));
         self.uf_rank.clear();
         self.uf_rank.resize(n, 0);
+        self.left_eq.clear();
+        self.left_eq.resize(n, 0);
+        crate::simd::left_equal_mask(&self.thresh_buf, w, h, &mut self.left_eq);
 
         for y in 0..h {
             let row = y * w;
@@ -295,7 +288,7 @@ impl Detector {
                 if v == 127 {
                     continue;
                 }
-                if x > 0 && self.thresh_buf[idx - 1] == v {
+                if x > 0 && self.left_eq[idx] != 0 {
                     uf_union(
                         &mut self.uf_parent,
                         &mut self.uf_rank,
@@ -464,7 +457,15 @@ impl Moment {
     }
 }
 
-fn fit_quad(pts: &[[f64; 2]]) -> Option<[[f64; 2]; 4]> {
+fn fit_quad(
+    pts: &[[f64; 2]],
+    ordered: &mut Vec<(f64, f64, [f64; 2])>,
+    pref: &mut Vec<Moment>,
+    err: &mut Vec<f64>,
+    err_s: &mut Vec<f64>,
+    peaks: &mut Vec<(usize, f64)>,
+    filtered: &mut Vec<usize>,
+) -> Option<[[f64; 2]; 4]> {
     let n = pts.len();
     if n < 20 {
         return None;
@@ -478,7 +479,8 @@ fn fit_quad(pts: &[[f64; 2]]) -> Option<[[f64; 2]; 4]> {
     cx /= n as f64;
     cy /= n as f64;
 
-    let mut ordered: Vec<(f64, f64, [f64; 2])> = Vec::with_capacity(n);
+    ordered.clear();
+    ordered.reserve(n);
     for &p in pts {
         let dx = p[0] - cx;
         let dy = p[1] - cy;
@@ -487,12 +489,13 @@ fn fit_quad(pts: &[[f64; 2]]) -> Option<[[f64; 2]; 4]> {
     ordered.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
 
     // Build circular prefix sums of length 2*n + 1.
-    let mut pref = Vec::with_capacity(2 * n + 1);
+    pref.clear();
+    pref.reserve(2 * n + 1);
     pref.push(Moment::zero());
     let mut acc = Moment::zero();
     for pass in 0..2 {
         let _ = pass;
-        for &(_, _, p) in &ordered {
+        for &(_, _, p) in ordered.iter() {
             acc.n += 1.0;
             acc.sx += p[0];
             acc.sy += p[1];
@@ -507,7 +510,8 @@ fn fit_quad(pts: &[[f64; 2]]) -> Option<[[f64; 2]; 4]> {
     if 2 * ksz >= n {
         return None;
     }
-    let mut err = Vec::with_capacity(n);
+    err.clear();
+    err.reserve(n);
     for i in 0..n {
         let i0 = if i >= ksz { i - ksz } else { i + n - ksz };
         let i1 = i0 + 2 * ksz + 1;
@@ -516,7 +520,8 @@ fn fit_quad(pts: &[[f64; 2]]) -> Option<[[f64; 2]; 4]> {
     }
 
     let smooth_r = (n / 80).clamp(1, 12);
-    let mut err_s = vec![0.0_f64; n];
+    err_s.clear();
+    err_s.resize(n, 0.0);
     let inv_w = 1.0 / (2 * smooth_r + 1) as f64;
     for (i, out) in err_s.iter_mut().enumerate() {
         let mut s = 0.0;
@@ -535,7 +540,7 @@ fn fit_quad(pts: &[[f64; 2]]) -> Option<[[f64; 2]; 4]> {
     let nms_r = (n / 16).clamp(3, 20);
 
     // Collect local maxima with circular plateau center tie-breaking.
-    let mut peaks: Vec<(usize, f64)> = Vec::new();
+    peaks.clear();
     let mut i = 0;
     while i < n {
         let val = err_s[i];
@@ -568,9 +573,9 @@ fn fit_quad(pts: &[[f64; 2]]) -> Option<[[f64; 2]; 4]> {
 
     // Keep at most 10 strongest peaks, then suppress close duplicates keeping strongest.
     peaks.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let mut filtered: Vec<usize> = Vec::new();
+    filtered.clear();
     let min_gap = (n / 20).max(4);
-    for (idx, _) in peaks {
+    for &(idx, _) in peaks.iter() {
         let too_close = filtered.iter().any(|&f| {
             let d = idx.abs_diff(f);
             d.min(n - d) < min_gap
@@ -919,31 +924,7 @@ fn decode_quad(
         }
     }
 
-    let mut best_id = 0u16;
-    let mut best_rot = 0usize;
-    let mut best_dist = u32::MAX;
-    let mut tie = false;
-    let max_d = u32::from(bits_corrected);
-
-    let mut cur = rcode;
-    for rot in 0..4 {
-        for (id, &code) in TAG36H11_CODES.iter().enumerate().take(TAG36H11_COUNT) {
-            let d = (cur ^ code).count_ones();
-            if d < best_dist {
-                best_dist = d;
-                best_id = id as u16;
-                best_rot = rot;
-                tie = false;
-            } else if d == best_dist && id as u16 != best_id {
-                tie = true;
-            }
-        }
-        cur = rotate90_36(cur);
-    }
-
-    if best_dist > max_d || tie {
-        return None;
-    }
+    let (best_id, best_rot, best_dist) = crate::simd::best_hamming(rcode, bits_corrected)?;
 
     // Reorder corners clockwise [TL, TR, BR, BL] matching the canonical unrotated tag frame.
     let mut ordered = [[0.0_f32; 2]; 4];

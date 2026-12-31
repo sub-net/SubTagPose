@@ -217,23 +217,91 @@ fn reflection_seed(r_a: &Mat3, n_flip: Vec3) -> Mat3 {
     ]
 }
 
-/// Analytically eliminate translation `t(R)` via the quadratic ray-projection reconstruction error.
-fn eliminate_translation(r: &Mat3, obj: &[Vec3; 4], rays: &[Vec3; 4]) -> Option<Vec3> {
+/// Cached Cholesky factor of the ray-only translation normal matrix.
+struct RayFactor {
+    l: [[f64; 3]; 3],
+}
+
+fn factor_ray_system(rays: &[Vec3; 4]) -> Option<RayFactor> {
     let mut m = [[0.0_f64; 3]; 3];
-    let mut b = [0.0_f64; 3];
-    for i in 0..4 {
-        let q = rays[i];
-        let rx = mat3_mul_vec(r, obj[i]);
-        let q_dot_rx = dot3(q, rx);
+    for q in rays {
         for row in 0..3 {
             for col in 0..3 {
                 let id = if row == col { 1.0 } else { 0.0 };
                 m[row][col] += id - q[row] * q[col];
             }
-            b[row] -= rx[row] - q[row] * q_dot_rx;
         }
     }
-    cholesky_solve(&m, &b)
+    let mut l = [[0.0_f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..=i {
+            let mut sum = m[i][j];
+            for k in 0..j {
+                sum -= l[i][k] * l[j][k];
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 1e-15 {
+                    return None;
+                }
+                l[i][j] = sqrt(sum);
+            } else {
+                l[i][j] = sum / l[j][j];
+            }
+        }
+    }
+    Some(RayFactor { l })
+}
+
+fn solve_ray_factor(factor: &RayFactor, b: &[f64; 3]) -> Option<Vec3> {
+    let l = &factor.l;
+    let mut y = [0.0; 3];
+    for i in 0..3 {
+        let mut sum = b[i];
+        for k in 0..i {
+            sum -= l[i][k] * y[k];
+        }
+        y[i] = sum / l[i][i];
+    }
+    let mut x = [0.0; 3];
+    for i in (0..3).rev() {
+        let mut sum = y[i];
+        for k in (i + 1)..3 {
+            sum -= l[k][i] * x[k];
+        }
+        let v = sum / l[i][i];
+        if !v.is_finite() {
+            return None;
+        }
+        x[i] = v;
+    }
+    Some(x)
+}
+
+/// Analytically eliminate translation `t(R)` via the cached ray-system factor.
+fn eliminate_translation(
+    r: &Mat3,
+    obj: &[Vec3; 4],
+    rays: &[Vec3; 4],
+    factor: &RayFactor,
+) -> Option<Vec3> {
+    let mut b = [0.0_f64; 3];
+    // SoA layout of the four rotated object points.
+    let mut rx = [[0.0_f64; 4]; 3];
+    for i in 0..4 {
+        let p = mat3_mul_vec(r, obj[i]);
+        rx[0][i] = p[0];
+        rx[1][i] = p[1];
+        rx[2][i] = p[2];
+    }
+    for i in 0..4 {
+        let q = rays[i];
+        let p = [rx[0][i], rx[1][i], rx[2][i]];
+        let q_dot_rx = dot3(q, p);
+        for row in 0..3 {
+            b[row] -= p[row] - q[row] * q_dot_rx;
+        }
+    }
+    solve_ray_factor(factor, &b)
 }
 
 fn reprojection_residuals(
@@ -274,26 +342,32 @@ fn refine_procay78(
     intr: &CameraIntrinsics,
 ) -> Option<(Mat3, Vec3, f64)> {
     // Phase 1: Cayley 3-DoF optimization with analytically eliminated translation `t(R(c))`.
+    let factor = factor_ray_system(rays)?;
     let mut c = [0.0_f64; 3];
-    let mut t = eliminate_translation(&r_base, obj, rays).unwrap_or(t_init);
+    let mut t = eliminate_translation(&r_base, obj, rays, &factor).unwrap_or(t_init);
     let (_, mut sse) = reprojection_residuals(&r_base, t, obj, img, intr)?;
     let mut lambda = 1e-3;
     let eps = 1e-6;
 
     for _ in 0..16 {
         let r_cur = mat3_mul(&r_base, &mat3_from_cayley(c));
-        let t_cur = eliminate_translation(&r_cur, obj, rays)?;
+        let t_cur = eliminate_translation(&r_cur, obj, rays, &factor)?;
         let (res0, sse0) = reprojection_residuals(&r_cur, t_cur, obj, img, intr)?;
         sse = sse0;
         t = t_cur;
 
         let mut j = [[0.0_f64; 3]; 8];
         let mut ok = true;
+        // Batched SoA perturbations of the three Cayley axes.
+        let mut pert_r = [r_cur; 3];
         for k in 0..3 {
             let mut cp = c;
             cp[k] += eps;
-            let rp = mat3_mul(&r_base, &mat3_from_cayley(cp));
-            let Some(tp) = eliminate_translation(&rp, obj, rays) else {
+            pert_r[k] = mat3_mul(&r_base, &mat3_from_cayley(cp));
+        }
+        for k in 0..3 {
+            let rp = pert_r[k];
+            let Some(tp) = eliminate_translation(&rp, obj, rays, &factor) else {
                 ok = false;
                 break;
             };
@@ -327,7 +401,7 @@ fn refine_procay78(
         };
         let c_try = [c[0] + dc[0], c[1] + dc[1], c[2] + dc[2]];
         let r_try = mat3_mul(&r_base, &mat3_from_cayley(c_try));
-        if let Some(t_try) = eliminate_translation(&r_try, obj, rays) {
+        if let Some(t_try) = eliminate_translation(&r_try, obj, rays, &factor) {
             if let Some((_, sse_try)) = reprojection_residuals(&r_try, t_try, obj, img, intr) {
                 if sse_try < sse0 {
                     c = c_try;

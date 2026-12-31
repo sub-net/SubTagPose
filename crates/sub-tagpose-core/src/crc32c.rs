@@ -29,11 +29,16 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
     crc32c_update(0, bytes)
 }
 
-/// Update an existing CRC32C checksum with `bytes`.
-pub fn crc32c_update(seed: u32, bytes: &[u8]) -> u32 {
+/// Scalar CRC32C used as the bit-exact reference for SIMD kernels.
+pub fn crc32c_update_scalar(seed: u32, bytes: &[u8]) -> u32 {
     let mut crc = !seed;
     for &b in bytes {
         crc = TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
+}
+
+/// Update an existing CRC32C checksum with `bytes`.
+pub fn crc32c_update(seed: u32, bytes: &[u8]) -> u32 {
+    crate::simd::crc32c_update(seed, bytes)
 }

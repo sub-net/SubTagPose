@@ -7,7 +7,10 @@
 
 #![no_std]
 #![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
+#![cfg_attr(feature = "simd", deny(unsafe_op_in_unsafe_fn))]
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 pub mod align;
 pub mod crc32c;
@@ -15,17 +18,19 @@ pub mod detector;
 pub mod error;
 pub mod linalg;
 pub mod pnp;
+pub mod simd;
 pub mod tag36h11_codes;
 pub mod types;
 pub mod wire;
 
 pub use align::{align_se2_huber, align_se3_huber};
-pub use crc32c::{crc32c, crc32c_update};
+pub use crc32c::{crc32c, crc32c_update, crc32c_update_scalar};
 pub use detector::{detect_batch, render_tag36h11, Detector, MAX_BITS_CORRECTED, MAX_IMAGE_DIM};
 pub use error::{AlignError, TagError};
 pub use pnp::{
     sample_lie_flow_pnp, solve_planar_pose, tag_object_corners, MAX_LIE_PARTICLES, MAX_LIE_STEPS,
 };
+pub use simd::simd_backend_name;
 pub use types::{
     AlignConfig, AlignmentFit, AlignmentRecord, CameraIntrinsics, DetectConfig, Detection,
     LieFlowConfig, PlanarCorrespondence, PlanarFit, PoseCorrespondence, PoseEstimate, PoseParticle,
