@@ -211,10 +211,9 @@ Priority: optional
 Homepage: ${HOMEPAGE}
 Depends: ${CLI_DEPENDS}
 Description: Pure-Rust tag36h11 detector, PnP-ProCay78 pose solver, and Huber aligner CLI
- SubTagPose voxelizes 3D vegetation point clouds into sparse 8x8x8
+ SubTagPose detects AprilTag tag36h11 markers in pure safe Rust,
  solves planar poses with PnP-ProCay78, runs multi-tag Huber SE(3)/SE(2)
  alignment, and encodes validated TGP1 binary bundles.
-  
  .
  This package installs /usr/bin/sub-tagpose.
 EOF

@@ -190,7 +190,7 @@ pub unsafe extern "C" fn sub_tagpose_detect_gray(
     let res = catch_unwind(AssertUnwindSafe(|| {
         let buf = slice::from_raw_parts(gray, n);
         let found = (*det).inner.detect_gray(buf, width, height)?;
-        let mut out: Vec<SubTagDetection> = found
+        let boxed: Box<[SubTagDetection]> = found
             .into_iter()
             .map(|d| SubTagDetection {
                 id: d.id,
@@ -199,15 +199,13 @@ pub unsafe extern "C" fn sub_tagpose_detect_gray(
                 decision_margin: d.decision_margin,
                 corners_px: d.corners_px,
             })
-            .collect();
-        out.shrink_to_fit();
-        let len = out.len();
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let len = boxed.len();
         let raw = if len == 0 {
             ptr::null_mut()
         } else {
-            let p = out.as_mut_ptr();
-            std::mem::forget(out);
-            p
+            Box::into_raw(boxed).cast::<SubTagDetection>()
         };
         *out_ptr = raw;
         *out_len = len;
@@ -358,7 +356,7 @@ pub unsafe extern "C" fn sub_tagpose_decode_tgp1(
             has_alignment: b.alignment.is_some(),
             has_covariance: b.covariances.is_some(),
         };
-        let mut dets: Vec<SubTagDetection> = b
+        let boxed: Box<[SubTagDetection]> = b
             .detections
             .into_iter()
             .map(|d| SubTagDetection {
@@ -368,15 +366,13 @@ pub unsafe extern "C" fn sub_tagpose_decode_tgp1(
                 decision_margin: d.decision_margin,
                 corners_px: d.corners_px,
             })
-            .collect();
-        dets.shrink_to_fit();
-        let dlen = dets.len();
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let dlen = boxed.len();
         let raw = if dlen == 0 {
             ptr::null_mut()
         } else {
-            let p = dets.as_mut_ptr();
-            std::mem::forget(dets);
-            p
+            Box::into_raw(boxed).cast::<SubTagDetection>()
         };
         *out_dets = raw;
         *out_det_len = dlen;
@@ -408,7 +404,8 @@ pub unsafe extern "C" fn sub_tagpose_free(
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if elem_size == std::mem::size_of::<SubTagDetection>() {
-            drop(Vec::from_raw_parts(ptr.cast::<SubTagDetection>(), len, len));
+            let s = slice::from_raw_parts_mut(ptr.cast::<SubTagDetection>(), len);
+            drop(Box::from_raw(s));
         }
     }));
 }
