@@ -155,6 +155,36 @@ fn so3_log_near_pi_preserves_yz_signs_when_x_vanishes() {
     assert!(logged[1] > 0.0 && logged[2] < 0.0, "axis {logged:?}");
 }
 
+fn assert_so3_log_near_pi(axis: [f64; 3]) {
+    let theta = core::f64::consts::PI - 5e-5;
+    let w = [axis[0] * theta, axis[1] * theta, axis[2] * theta];
+    let r = so3_exp(w);
+    let logged = so3_log(&r);
+    for i in 0..3 {
+        assert!(
+            (logged[i] - w[i]).abs() < 1e-6,
+            "axis {axis:?} recovered {logged:?}, expected {w:?}"
+        );
+    }
+}
+
+#[test]
+fn so3_log_near_pi_recovers_signed_axes() {
+    let s = core::f64::consts::FRAC_1_SQRT_2;
+    for axis in [
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+        [0.0, s, -s],
+        [-1.0, 0.0, 0.0],
+    ] {
+        assert_so3_log_near_pi(axis);
+    }
+}
+
 #[test]
 fn lie_flow_rejects_unbounded_and_nonfinite_config() {
     let intr = CameraIntrinsics {

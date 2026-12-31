@@ -167,7 +167,14 @@ pub fn so3_log(r: &Mat3) -> Vec3 {
             }
         }
         let n = norm3(axis).max(1e-12);
-        return scale3(axis, theta / n);
+        let mut axis_u = scale3(axis, 1.0 / n);
+        // Global sign from the skew-symmetric part (R - R^T)/2.
+        // For theta in (0, pi), u · [R21-R12, R02-R20, R10-R01] >= 0.
+        let skew = [r[2][1] - r[1][2], r[0][2] - r[2][0], r[1][0] - r[0][1]];
+        if dot3(axis_u, skew) < 0.0 {
+            axis_u = scale3(axis_u, -1.0);
+        }
+        return scale3(axis_u, theta);
     }
     let scale = theta / (2.0 * sin(theta));
     [

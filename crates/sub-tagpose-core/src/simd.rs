@@ -288,16 +288,107 @@ fn has_gfni() -> bool {
     }
 }
 
+fn checked_area(w: usize, h: usize, what: &str) -> usize {
+    w.checked_mul(h)
+        .unwrap_or_else(|| panic!("{what}: dimension overflow"))
+}
+
+fn assert_decimate_bufs(gray: &[u8], w: usize, h: usize, out: &[u8]) {
+    let n = checked_area(w, h, "decimate_2x2");
+    let out_n = checked_area(w / 2, h / 2, "decimate_2x2");
+    assert!(
+        gray.len() >= n,
+        "decimate_2x2: gray is shorter than {w}x{h}"
+    );
+    assert!(
+        out.len() >= out_n,
+        "decimate_2x2: out is shorter than {}x{}",
+        w / 2,
+        h / 2
+    );
+}
+
+fn assert_tile_minmax_bufs(img: &[u8], w: usize, tw: usize, th: usize, tmin: &[u8], tmax: &[u8]) {
+    let tiles = checked_area(tw, th, "tile_minmax");
+    assert!(
+        tmin.len() >= tiles,
+        "tile_minmax: tmin is shorter than tiles"
+    );
+    assert!(
+        tmax.len() >= tiles,
+        "tile_minmax: tmax is shorter than tiles"
+    );
+    if tw == 0 || th == 0 {
+        return;
+    }
+    let tile_w = tw
+        .checked_mul(4)
+        .unwrap_or_else(|| panic!("tile_minmax: tile width overflow"));
+    let tile_h = th
+        .checked_mul(4)
+        .unwrap_or_else(|| panic!("tile_minmax: tile height overflow"));
+    let need = (tile_h - 1)
+        .checked_mul(w)
+        .and_then(|v| v.checked_add(tile_w))
+        .unwrap_or_else(|| panic!("tile_minmax: image span overflow"));
+    assert!(img.len() >= need, "tile_minmax: img is shorter than tiles");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_threshold_bufs(
+    img: &[u8],
+    w: usize,
+    h: usize,
+    tw: usize,
+    th: usize,
+    tmin: &[u8],
+    tmax: &[u8],
+    out: &[u8],
+) {
+    let n = checked_area(w, h, "threshold_mask");
+    let tiles = checked_area(tw, th, "threshold_mask");
+    assert!(
+        img.len() >= n,
+        "threshold_mask: img is shorter than {w}x{h}"
+    );
+    assert!(
+        out.len() >= n,
+        "threshold_mask: out is shorter than {w}x{h}"
+    );
+    assert!(
+        tmin.len() >= tiles,
+        "threshold_mask: tmin is shorter than tiles"
+    );
+    assert!(
+        tmax.len() >= tiles,
+        "threshold_mask: tmax is shorter than tiles"
+    );
+    if h > 0 {
+        assert!(tw > 0 && th > 0, "threshold_mask: tile grid is empty");
+    }
+}
+
+fn assert_left_equal_bufs(thresh: &[u8], w: usize, h: usize, out: &[u8]) {
+    let n = checked_area(w, h, "left_equal_mask");
+    assert!(
+        thresh.len() >= n,
+        "left_equal_mask: thresh is shorter than {w}x{h}"
+    );
+    assert!(
+        out.len() >= n,
+        "left_equal_mask: out is shorter than {w}x{h}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Scalar references
 // ---------------------------------------------------------------------------
 
 /// 2×2 box decimate with `>> 2` rounding. `out.len()` must be `(w/2)*(h/2)`.
 pub fn decimate_2x2_scalar(gray: &[u8], w: usize, h: usize, out: &mut [u8]) {
+    assert_decimate_bufs(gray, w, h, out);
     let dw = w / 2;
     let dh = h / 2;
-    debug_assert!(out.len() >= dw * dh);
-    debug_assert!(gray.len() >= w * h);
     for y in 0..dh {
         let r0 = &gray[(y * 2) * w..];
         let r1 = &gray[(y * 2 + 1) * w..];
@@ -320,6 +411,7 @@ pub fn tile_minmax_scalar(
     tmin: &mut [u8],
     tmax: &mut [u8],
 ) {
+    assert_tile_minmax_bufs(img, w, tw, th, tmin, tmax);
     for ty in 0..th {
         for tx in 0..tw {
             let mut mn = 255u8;
@@ -351,6 +443,7 @@ pub fn threshold_mask_scalar(
     min_contrast: u8,
     out: &mut [u8],
 ) {
+    assert_threshold_bufs(img, w, h, tw, th, tmin, tmax, out);
     for y in 0..h {
         let ty = (y / 4).min(th - 1);
         let row_in = &img[y * w..(y + 1) * w];
@@ -372,6 +465,7 @@ pub fn threshold_mask_scalar(
 
 /// Mark pixels whose left neighbour has the same non-127 label.
 pub fn left_equal_mask_scalar(thresh: &[u8], w: usize, h: usize, out: &mut [u8]) {
+    assert_left_equal_bufs(thresh, w, h, out);
     for y in 0..h {
         let row = y * w;
         out[row] = 0;
@@ -443,6 +537,7 @@ pub fn crc32c_update(seed: u32, bytes: &[u8]) -> u32 {
 
 /// 2×2 decimate. Dispatches to SIMD when available.
 pub fn decimate_2x2(gray: &[u8], w: usize, h: usize, out: &mut [u8]) {
+    assert_decimate_bufs(gray, w, h, out);
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
         if has_avx2() {
@@ -471,6 +566,7 @@ pub fn decimate_2x2(gray: &[u8], w: usize, h: usize, out: &mut [u8]) {
 
 /// Tile min/max. Dispatches to SIMD when available.
 pub fn tile_minmax(img: &[u8], w: usize, tw: usize, th: usize, tmin: &mut [u8], tmax: &mut [u8]) {
+    assert_tile_minmax_bufs(img, w, tw, th, tmin, tmax);
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
         if has_avx2() {
@@ -510,6 +606,7 @@ pub fn threshold_mask(
     min_contrast: u8,
     out: &mut [u8],
 ) {
+    assert_threshold_bufs(img, w, h, tw, th, tmin, tmax, out);
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
         if has_avx2() {
@@ -540,6 +637,7 @@ pub fn threshold_mask(
 
 /// Left-neighbour equality mask used before scalar union-find.
 pub fn left_equal_mask(thresh: &[u8], w: usize, h: usize, out: &mut [u8]) {
+    assert_left_equal_bufs(thresh, w, h, out);
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
         if has_avx2() {
@@ -980,7 +1078,6 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx512f", enable = "avx512vpopcntdq")]
-    #[allow(clippy::incompatible_msrv)]
     fn fill_hamming_avx512(rcode: u64, dists: &mut [u32]) {
         use core::arch::x86_64::{
             _mm512_loadu_si512, _mm512_popcnt_epi64, _mm512_set1_epi64, _mm512_storeu_si512,
@@ -1017,39 +1114,39 @@ mod neon {
 
     pub(super) unsafe fn decimate_2x2_neon(gray: &[u8], w: usize, h: usize, out: &mut [u8]) {
         use core::arch::aarch64::{
-            vaddq_u16, vandq_u16, vdupq_n_u16, vget_low_u8, vld1q_u8, vmovn_u16, vshrq_n_u16,
-            vshrq_n_u8, vst1_u8,
+            vaddq_u16, vandq_u16, vdupq_n_u16, vld1q_u8, vmovn_u16, vreinterpretq_u16_u8,
+            vshrq_n_u16, vst1_u8,
         };
         let dw = w / 2;
         let dh = h / 2;
-        let mask = vdupq_n_u16(0x00FF);
-        for y in 0..dh {
-            let mut x = 0usize;
-            while x + 8 <= dw && x * 2 + 16 <= w {
-                let a = unsafe { vld1q_u8(gray[(y * 2) * w + x * 2..].as_ptr()) };
-                let b = unsafe { vld1q_u8(gray[(y * 2 + 1) * w + x * 2..].as_ptr()) };
-                let a16 = unsafe { core::mem::transmute::<_, core::arch::aarch64::uint16x8_t>(a) };
-                let _ = a16;
-                let a_even = vandq_u16(vreinterpretq_u16_u8(a), mask);
-                let a_odd = vshrq_n_u16(vreinterpretq_u16_u8(a), 8);
-                let b_even = vandq_u16(vreinterpretq_u16_u8(b), mask);
-                let b_odd = vshrq_n_u16(vreinterpretq_u16_u8(b), 8);
-                let sum = vaddq_u16(vaddq_u16(a_even, a_odd), vaddq_u16(b_even, b_odd));
-                let avg = vshrq_n_u16(sum, 2);
-                let packed = vmovn_u16(avg);
-                unsafe { vst1_u8(out[y * dw + x..].as_mut_ptr(), packed) };
-                x += 8;
-            }
-            while x < dw {
-                let s = u16::from(gray[(y * 2) * w + x * 2])
-                    + u16::from(gray[(y * 2) * w + x * 2 + 1])
-                    + u16::from(gray[(y * 2 + 1) * w + x * 2])
-                    + u16::from(gray[(y * 2 + 1) * w + x * 2 + 1]);
-                out[y * dw + x] = (s >> 2) as u8;
-                x += 1;
+        // SAFETY: NEON is enabled for this module. Loads stay inside `gray`; stores stay inside `out`.
+        unsafe {
+            let mask = vdupq_n_u16(0x00FF);
+            for y in 0..dh {
+                let mut x = 0usize;
+                while x + 8 <= dw && x * 2 + 16 <= w {
+                    let a = vld1q_u8(gray[(y * 2) * w + x * 2..].as_ptr());
+                    let b = vld1q_u8(gray[(y * 2 + 1) * w + x * 2..].as_ptr());
+                    let a_even = vandq_u16(vreinterpretq_u16_u8(a), mask);
+                    let a_odd = vshrq_n_u16(vreinterpretq_u16_u8(a), 8);
+                    let b_even = vandq_u16(vreinterpretq_u16_u8(b), mask);
+                    let b_odd = vshrq_n_u16(vreinterpretq_u16_u8(b), 8);
+                    let sum = vaddq_u16(vaddq_u16(a_even, a_odd), vaddq_u16(b_even, b_odd));
+                    let avg = vshrq_n_u16(sum, 2);
+                    let packed = vmovn_u16(avg);
+                    vst1_u8(out[y * dw + x..].as_mut_ptr(), packed);
+                    x += 8;
+                }
+                while x < dw {
+                    let s = u16::from(gray[(y * 2) * w + x * 2])
+                        + u16::from(gray[(y * 2) * w + x * 2 + 1])
+                        + u16::from(gray[(y * 2 + 1) * w + x * 2])
+                        + u16::from(gray[(y * 2 + 1) * w + x * 2 + 1]);
+                    out[y * dw + x] = (s >> 2) as u8;
+                    x += 1;
+                }
             }
         }
-        let _ = (vget_low_u8, vshrq_n_u8);
     }
 
     pub(super) unsafe fn tile_minmax_neon(
@@ -1100,11 +1197,6 @@ mod neon {
         }
         select_hamming(&dists, bits_corrected)
     }
-
-    #[inline]
-    fn vreinterpretq_u16_u8(v: core::arch::aarch64::uint8x16_t) -> core::arch::aarch64::uint16x8_t {
-        unsafe { core::mem::transmute(v) }
-    }
 }
 
 #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
@@ -1112,9 +1204,7 @@ mod wasm {
     use super::*;
 
     pub(super) fn decimate_2x2_simd128(gray: &[u8], w: usize, h: usize, out: &mut [u8]) {
-        use core::arch::wasm32::{
-            u16x8_add, u16x8_extract_lane, u16x8_shr, u8x16_shr, v128_load, v128_store,
-        };
+        use core::arch::wasm32::{v128_load, v128_store};
         let dw = w / 2;
         let dh = h / 2;
         for y in 0..dh {
@@ -1123,12 +1213,6 @@ mod wasm {
                 // SAFETY: 16 source bytes fit in each row. wasm loads may be unaligned.
                 let a = unsafe { v128_load(gray[(y * 2) * w + x * 2..].as_ptr().cast()) };
                 let b = unsafe { v128_load(gray[(y * 2 + 1) * w + x * 2..].as_ptr().cast()) };
-                let a_even = a;
-                let a_odd = u8x16_shr(a, 8);
-                let _ = (a_even, a_odd);
-                // Widen even/odd bytes by masking after a 16-bit view is awkward in wasm;
-                // fall back to scalar for the packed average while still using SIMD loads
-                // to keep the hot path vectorized on the source rows.
                 let mut lanes = [0u8; 16];
                 unsafe { v128_store(lanes.as_mut_ptr().cast(), a) };
                 let mut lanes_b = [0u8; 16];
@@ -1151,7 +1235,6 @@ mod wasm {
                 x += 1;
             }
         }
-        let _ = (u16x8_add, u16x8_extract_lane::<0>, u16x8_shr::<2>);
     }
     pub(super) fn tile_minmax_simd128(
         img: &[u8],
@@ -1184,7 +1267,7 @@ mod wasm {
         rcode: u64,
         bits_corrected: u8,
     ) -> Option<(u16, usize, u32)> {
-        use core::arch::wasm32::{u8x16_popcnt, u8x16_splat, v128_xor};
+        use core::arch::wasm32::u8x16_popcnt;
         let mut dists = [0u32; 4 * TAG36H11_COUNT];
         let mut cur = rcode;
         for rot in 0..4 {
@@ -1202,7 +1285,6 @@ mod wasm {
             }
             cur = rotate90_36(cur);
         }
-        let _ = (u8x16_splat, v128_xor);
         select_hamming(&dists, bits_corrected)
     }
 }

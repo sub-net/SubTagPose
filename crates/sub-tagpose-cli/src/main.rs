@@ -353,7 +353,11 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let mut det = Detector::new(DetectConfig::default()).map_err(|e| e.to_string())?;
     let (dt, total_tags) = time_detect(&mut det, &buf, w, h, 10)?;
-    println!("bench detect 1920x1080 (decimate=2, 337px): {dt:.2} ms/frame (tags={total_tags})");
+    if !json {
+        println!(
+            "bench detect 1920x1080 (decimate=2, 337px): {dt:.2} ms/frame (tags={total_tags})"
+        );
+    }
 
     let intr = CameraIntrinsics {
         fx: 1200.0,
@@ -383,7 +387,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     }
     let dt_pnp = t1.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
     let mean_rmse = rmse_acc / f64::from(iters);
-    println!("bench PnP-ProCay78: {dt_pnp:.2} us/tag (mean_rmse={mean_rmse:.4} px)");
+    if !json {
+        println!("bench PnP-ProCay78: {dt_pnp:.2} us/tag (mean_rmse={mean_rmse:.4} px)");
+    }
 
     // Extra cases: CRC, multi-tag, decimate=1, 4K, alignment.
     let crc_buf: Vec<u8> = (0..1_048_576).map(|i| (i * 73) as u8).collect();
@@ -393,14 +399,18 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         crc_acc ^= crc32c(&crc_buf);
     }
     let dt_crc = tcrc.elapsed().as_secs_f64() * 1e3 / 8.0;
-    println!("bench crc32c 1MiB: {dt_crc:.2} ms (crc={crc_acc:#010x})");
+    if !json {
+        println!("bench crc32c 1MiB: {dt_crc:.2} ms (crc={crc_acc:#010x})");
+    }
 
     let mut multi = vec![240u8; (w * h) as usize];
     render_tag36h11(&mut multi, w, h, 3, [120, 120], 180, 0).map_err(|e| e.to_string())?;
     render_tag36h11(&mut multi, w, h, 7, [900, 400], 220, 2).map_err(|e| e.to_string())?;
     render_tag36h11(&mut multi, w, h, 11, [1500, 700], 160, 1).map_err(|e| e.to_string())?;
     let (dt_multi, tags_multi) = time_detect(&mut det, &multi, w, h, 8)?;
-    println!("bench detect 1920x1080 multi-tag: {dt_multi:.2} ms/frame (tags={tags_multi})");
+    if !json {
+        println!("bench detect 1920x1080 multi-tag: {dt_multi:.2} ms/frame (tags={tags_multi})");
+    }
 
     let mut det1 = Detector::new(DetectConfig {
         decimate: 1,
@@ -408,7 +418,11 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     })
     .map_err(|e| e.to_string())?;
     let (dt_d1, tags_d1) = time_detect(&mut det1, &buf, w, h, 6)?;
-    println!("bench detect 1920x1080 (decimate=1, 337px): {dt_d1:.2} ms/frame (tags={tags_d1})");
+    if !json {
+        println!(
+            "bench detect 1920x1080 (decimate=1, 337px): {dt_d1:.2} ms/frame (tags={tags_d1})"
+        );
+    }
 
     let (w4, h4) = (3840u32, 2160u32);
     let mut buf4 = vec![240u8; (w4 * h4) as usize];
@@ -424,7 +438,11 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     let mut det4 = Detector::new(DetectConfig::default()).map_err(|e| e.to_string())?;
     let (dt_4k, tags_4k) = time_detect(&mut det4, &buf4, w4, h4, 4)?;
-    println!("bench detect 3840x2160 (decimate=2, 337px): {dt_4k:.2} ms/frame (tags={tags_4k})");
+    if !json {
+        println!(
+            "bench detect 3840x2160 (decimate=2, 337px): {dt_4k:.2} ms/frame (tags={tags_4k})"
+        );
+    }
 
     let pts = [
         [0.0_f64, 0.0, 0.0],
@@ -455,7 +473,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         }
     }
     let dt_align = tal.elapsed().as_secs_f64() * 1e6 / 200.0;
-    println!("bench align_se3_huber: {dt_align:.2} us/solve (ok={align_ok})");
+    if !json {
+        println!("bench align_se3_huber: {dt_align:.2} us/solve (ok={align_ok})");
+    }
 
     if json {
         println!(

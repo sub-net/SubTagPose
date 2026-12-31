@@ -35,21 +35,67 @@ fn clear_err() {
     LAST_ERR.with(|slot| *slot.borrow_mut() = None);
 }
 
+fn ptr_aligned<T>(ptr: *const T) -> bool {
+    (ptr as usize).is_multiple_of(core::mem::align_of::<T>())
+}
+
 /// Reject slice constructions that would violate `from_raw_parts` preconditions.
+/// Alignment is checked even when `count == 0`. Callers must not build a slice
+/// from a zero-length pointer; use [`raw_slice`] instead.
 fn raw_slice_ok<T>(ptr: *const T, count: usize) -> bool {
+    if ptr.is_null() {
+        return count == 0;
+    }
+    if !ptr_aligned(ptr) {
+        return false;
+    }
     if count == 0 {
         return true;
-    }
-    if ptr.is_null() {
-        return false;
     }
     let Some(bytes) = count.checked_mul(core::mem::size_of::<T>()) else {
         return false;
     };
-    if bytes > isize::MAX as usize {
+    bytes <= isize::MAX as usize
+}
+
+fn raw_mut_ok<T>(ptr: *mut T) -> bool {
+    !ptr.is_null() && ptr_aligned(ptr)
+}
+
+fn ranges_overlap(a: usize, a_len: usize, b: usize, b_len: usize) -> bool {
+    if a_len == 0 || b_len == 0 {
         return false;
     }
-    (ptr as usize).is_multiple_of(core::mem::align_of::<T>())
+    let Some(a_end) = a.checked_add(a_len) else {
+        return true;
+    };
+    let Some(b_end) = b.checked_add(b_len) else {
+        return true;
+    };
+    a < b_end && b < a_end
+}
+
+fn ptrs_overlap<A, B>(a: *const A, a_count: usize, b: *const B, b_count: usize) -> bool {
+    let Some(a_bytes) = a_count.checked_mul(core::mem::size_of::<A>()) else {
+        return true;
+    };
+    let Some(b_bytes) = b_count.checked_mul(core::mem::size_of::<B>()) else {
+        return true;
+    };
+    ranges_overlap(a as usize, a_bytes, b as usize, b_bytes)
+}
+
+/// Build a shared slice without ever calling `from_raw_parts` on a zero-length
+/// pointer, which may be dangling or misaligned.
+///
+/// # Safety
+/// When `count > 0`, `ptr` must satisfy `from_raw_parts` for `count` items.
+unsafe fn raw_slice<'a, T>(ptr: *const T, count: usize) -> &'a [T] {
+    if count == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(ptr, count)
+    }
 }
 
 pub struct SubTagDetector {
@@ -200,6 +246,10 @@ pub unsafe extern "C" fn sub_tagpose_detect_gray(
         set_err("null pointer argument");
         return SUB_TAGPOSE_ERR_NULL;
     }
+    if !ptr_aligned(det) || !raw_mut_ok(out_ptr) || !raw_mut_ok(out_len) {
+        set_err("invalid detect pointer alignment");
+        return SUB_TAGPOSE_ERR_ARG;
+    }
     let Some(n) = (width as usize).checked_mul(height as usize) else {
         set_err("dimension overflow");
         return SUB_TAGPOSE_ERR_ARG;
@@ -208,8 +258,15 @@ pub unsafe extern "C" fn sub_tagpose_detect_gray(
         set_err("invalid gray slice length or alignment");
         return SUB_TAGPOSE_ERR_ARG;
     }
+    if ptrs_overlap(gray, n, out_ptr, 1)
+        || ptrs_overlap(gray, n, out_len, 1)
+        || ptrs_overlap(out_ptr, 1, out_len, 1)
+    {
+        set_err("overlapping detect pointers");
+        return SUB_TAGPOSE_ERR_ARG;
+    }
     let res = catch_unwind(AssertUnwindSafe(|| {
-        let buf = slice::from_raw_parts(gray, n);
+        let buf = unsafe { raw_slice(gray, n) };
         let found = (*det).inner.detect_gray(buf, width, height)?;
         let boxed: Box<[SubTagDetection]> = found
             .into_iter()
@@ -228,8 +285,8 @@ pub unsafe extern "C" fn sub_tagpose_detect_gray(
         } else {
             Box::into_raw(boxed).cast::<SubTagDetection>()
         };
-        *out_ptr = raw;
-        *out_len = len;
+        ptr::write(out_ptr, raw);
+        ptr::write(out_len, len);
         Ok::<(), sub_tagpose_core::TagError>(())
     }));
     match res {
@@ -263,12 +320,16 @@ pub unsafe extern "C" fn sub_tagpose_solve_pose(
         set_err("invalid corners slice alignment");
         return SUB_TAGPOSE_ERR_ARG;
     }
-    if !raw_slice_ok(intrinsics, 1) || !raw_slice_ok(out_pose, 1) {
+    if !raw_slice_ok(intrinsics, 1) || !raw_mut_ok(out_pose) {
         set_err("invalid pose pointer alignment");
         return SUB_TAGPOSE_ERR_ARG;
     }
+    if ptrs_overlap(corners_px, 4, out_pose, 1) || ptrs_overlap(intrinsics, 1, out_pose, 1) {
+        set_err("overlapping pose pointers");
+        return SUB_TAGPOSE_ERR_ARG;
+    }
     let res = catch_unwind(AssertUnwindSafe(|| {
-        let cs = slice::from_raw_parts(corners_px, 4);
+        let cs = unsafe { raw_slice(corners_px, 4) };
         let arr = [cs[0], cs[1], cs[2], cs[3]];
         let k = &*intrinsics;
         let intr = CameraIntrinsics {
@@ -280,13 +341,16 @@ pub unsafe extern "C" fn sub_tagpose_solve_pose(
             height: k.height,
         };
         let est = solve_planar_pose(&arr, tag_size_m, &intr)?;
-        *out_pose = SubTagPose {
-            t_m: est.pose.t_m,
-            q_xyzw: est.pose.q_xyzw,
-            reproj_rmse_px: est.reproj_rmse_px,
-            pose_error_ratio: est.pose_error_ratio,
-            ambiguous: est.ambiguous,
-        };
+        ptr::write(
+            out_pose,
+            SubTagPose {
+                t_m: est.pose.t_m,
+                q_xyzw: est.pose.q_xyzw,
+                reproj_rmse_px: est.reproj_rmse_px,
+                pose_error_ratio: est.pose_error_ratio,
+                ambiguous: est.ambiguous,
+            },
+        );
         Ok::<(), sub_tagpose_core::TagError>(())
     }));
     match res {
@@ -316,12 +380,16 @@ pub unsafe extern "C" fn sub_tagpose_align_se3(
         set_err("null pointer argument");
         return SUB_TAGPOSE_ERR_NULL;
     }
-    if !raw_slice_ok(corrs, count) || !raw_slice_ok(out_fit, 1) {
+    if !raw_slice_ok(corrs, count) || !raw_mut_ok(out_fit) {
         set_err("invalid correspondence slice length or alignment");
         return SUB_TAGPOSE_ERR_ARG;
     }
+    if ptrs_overlap(corrs, count, out_fit, 1) {
+        set_err("overlapping align pointers");
+        return SUB_TAGPOSE_ERR_ARG;
+    }
     let res = catch_unwind(AssertUnwindSafe(|| {
-        let raw = slice::from_raw_parts(corrs, count);
+        let raw = unsafe { raw_slice(corrs, count) };
         let list: Vec<PoseCorrespondence> = raw
             .iter()
             .map(|c| PoseCorrespondence {
@@ -335,14 +403,17 @@ pub unsafe extern "C" fn sub_tagpose_align_se3(
             ..AlignConfig::default()
         };
         let fit = align_se3_huber(&list, &Se3::default(), &cfg)?;
-        *out_fit = SubTagAlignFit {
-            t_m: fit.transform.t_m,
-            q_xyzw: fit.transform.q_xyzw,
-            rms_mm: fit.rms_mm,
-            inlier_count: fit.inlier_count,
-            rank: fit.rank,
-            iterations: fit.iterations,
-        };
+        ptr::write(
+            out_fit,
+            SubTagAlignFit {
+                t_m: fit.transform.t_m,
+                q_xyzw: fit.transform.q_xyzw,
+                rms_mm: fit.rms_mm,
+                inlier_count: fit.inlier_count,
+                rank: fit.rank,
+                iterations: fit.iterations,
+            },
+        );
         Ok::<(), sub_tagpose_core::AlignError>(())
     }));
     match res {
@@ -373,26 +444,43 @@ pub unsafe extern "C" fn sub_tagpose_decode_tgp1(
         set_err("null pointer argument");
         return SUB_TAGPOSE_ERR_NULL;
     }
-    if !raw_slice_ok(bytes, len) {
+    if !raw_slice_ok(bytes, len)
+        || !raw_mut_ok(out_info)
+        || !raw_mut_ok(out_dets)
+        || !raw_mut_ok(out_det_len)
+    {
         set_err("invalid TGP1 slice length or alignment");
         return SUB_TAGPOSE_ERR_ARG;
     }
+    if ptrs_overlap(bytes, len, out_info, 1)
+        || ptrs_overlap(bytes, len, out_dets, 1)
+        || ptrs_overlap(bytes, len, out_det_len, 1)
+        || ptrs_overlap(out_info, 1, out_dets, 1)
+        || ptrs_overlap(out_info, 1, out_det_len, 1)
+        || ptrs_overlap(out_dets, 1, out_det_len, 1)
+    {
+        set_err("overlapping decode pointers");
+        return SUB_TAGPOSE_ERR_ARG;
+    }
     let res = catch_unwind(AssertUnwindSafe(|| {
-        let slice = slice::from_raw_parts(bytes, len);
+        let slice = unsafe { raw_slice(bytes, len) };
         let b = decode_tgp1(slice)?;
-        *out_info = SubTagBundleInfo {
-            family_id: b.family as u8,
-            bits_corrected: b.bits_corrected,
-            reserved: 0,
-            image_width: b.image_width,
-            image_height: b.image_height,
-            tag_count: b.detections.len() as u32,
-            timestamp_ns: b.timestamp_ns,
-            tag_size_mm: b.tag_size_mm,
-            has_poses: b.poses.is_some(),
-            has_alignment: b.alignment.is_some(),
-            has_covariance: b.covariances.is_some(),
-        };
+        ptr::write(
+            out_info,
+            SubTagBundleInfo {
+                family_id: b.family as u8,
+                bits_corrected: b.bits_corrected,
+                reserved: 0,
+                image_width: b.image_width,
+                image_height: b.image_height,
+                tag_count: b.detections.len() as u32,
+                timestamp_ns: b.timestamp_ns,
+                tag_size_mm: b.tag_size_mm,
+                has_poses: b.poses.is_some(),
+                has_alignment: b.alignment.is_some(),
+                has_covariance: b.covariances.is_some(),
+            },
+        );
         let boxed: Box<[SubTagDetection]> = b
             .detections
             .into_iter()
@@ -411,8 +499,8 @@ pub unsafe extern "C" fn sub_tagpose_decode_tgp1(
         } else {
             Box::into_raw(boxed).cast::<SubTagDetection>()
         };
-        *out_dets = raw;
-        *out_det_len = dlen;
+        ptr::write(out_dets, raw);
+        ptr::write(out_det_len, dlen);
         Ok::<(), sub_tagpose_core::TagError>(())
     }));
     match res {

@@ -104,3 +104,54 @@ fn hamming_simd_matches_scalar_and_ties() {
     // A far codeword must miss under the correction radius.
     assert_eq!(best_hamming(0, 0), best_hamming_scalar(0, 0));
 }
+
+#[test]
+#[should_panic(expected = "decimate_2x2")]
+fn decimate_rejects_short_gray() {
+    let gray = [0u8; 8];
+    let mut out = [0u8; 16];
+    decimate_2x2(&gray, 16, 16, &mut out);
+}
+
+#[test]
+#[should_panic(expected = "decimate_2x2")]
+fn decimate_rejects_short_out() {
+    let gray = [0u8; 16 * 16];
+    let mut out = [0u8; 4];
+    decimate_2x2(&gray, 16, 16, &mut out);
+}
+
+#[test]
+#[should_panic(expected = "tile_minmax")]
+fn tile_minmax_rejects_short_img() {
+    let img = [0u8; 8];
+    let mut tmin = [0u8; 16];
+    let mut tmax = [0u8; 16];
+    tile_minmax(&img, 16, 4, 4, &mut tmin, &mut tmax);
+}
+
+#[test]
+#[should_panic(expected = "threshold_mask")]
+fn threshold_rejects_short_out() {
+    let img = [0u8; 16 * 16];
+    let tmin = [0u8; 16];
+    let tmax = [255u8; 16];
+    let mut out = [0u8; 8];
+    threshold_mask(&img, 16, 16, 4, 4, &tmin, &tmax, 5, &mut out);
+}
+
+#[test]
+#[should_panic(expected = "left_equal_mask")]
+fn left_equal_rejects_short_thresh() {
+    let thresh = [0u8; 8];
+    let mut out = [0u8; 16 * 4];
+    left_equal_mask(&thresh, 16, 4, &mut out);
+}
+
+#[test]
+#[should_panic(expected = "decimate_2x2")]
+fn decimate_scalar_rejects_short_gray() {
+    let gray = [0u8; 8];
+    let mut out = [0u8; 16];
+    decimate_2x2_scalar(&gray, 16, 16, &mut out);
+}
