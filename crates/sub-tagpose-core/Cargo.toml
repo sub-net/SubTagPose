@@ -1,0 +1,26 @@
+[package]
+name = "sub-tagpose-core"
+description = "SubTagPose: pure-Rust no_std + alloc tag36h11 fiducial detector, PnP-ProCay78 planar pose solver, Huber SE(3)/SE(2) alignment, and TGP1 codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["apriltag", "pnp", "pose", "calibration", "no-std"]
+categories = ["algorithms", "computer-vision", "no-std"]
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["lib"]
+
+[features]
+default = []
+std = []
+simd = []
+parallel = ["std", "dep:rayon"]
+
+[dependencies]
+libm = "0.2"
+rayon = { version = "1.10", optional = true }

@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: sub-tagpose
+Description: SubTagPose C99 tag36h11 detector, PnP-ProCay78 planar pose solver, and Huber SE(3) aligner
+URL: https://git.exil.es/algo/SubTagPose
+Version: @VERSION@
+Libs: -L${libdir} -lsub_tagpose
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}

@@ -1,0 +1,24 @@
+[package]
+name = "sub-tagpose-cli"
+description = "Command-line detector, PnP-ProCay78 pose solver, Huber aligner, TGP1 verifier, and benchmark tool for SubTagPose"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["apriltag", "pnp", "pose", "calibration", "cli"]
+categories = ["command-line-utilities", "computer-vision", "algorithms"]
+
+[[bin]]
+name = "sub-tagpose"
+path = "src/main.rs"
+
+[features]
+default = ["simd", "parallel"]
+simd = ["sub-tagpose-core/simd"]
+parallel = ["sub-tagpose-core/parallel"]
+
+[dependencies]
+sub-tagpose-core = { path = "../sub-tagpose-core", features = ["std"] }

@@ -1,0 +1,24 @@
+[package]
+name = "sub-tagpose-ffi"
+description = "Panic-safe C99 FFI bindings (cdylib + staticlib + rlib) for SubTagPose"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["apriltag", "pnp", "pose", "ffi", "c99"]
+categories = ["computer-vision", "algorithms", "api-bindings"]
+
+[lib]
+name = "sub_tagpose"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["simd"]
+parallel = ["sub-tagpose-core/parallel"]
+simd = ["sub-tagpose-core/std", "sub-tagpose-core/simd"]
+
+[dependencies]
+sub-tagpose-core = { path = "../sub-tagpose-core", features = ["std"] }

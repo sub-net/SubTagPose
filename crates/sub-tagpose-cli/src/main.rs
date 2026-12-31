@@ -1,0 +1,336 @@
+//! `sub-tagpose` CLI: `detect`, `pose`, `align`, `verify`, `bench`.
+
+use std::env;
+use std::fs;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use sub_tagpose_core::detector::render_tag36h11;
+use sub_tagpose_core::linalg::{add3, mat3_mul_vec, so3_exp};
+use sub_tagpose_core::{
+    align_se3_huber, decode_tgp1, encode_tgp1, solve_planar_pose, tag_object_corners, AlignConfig,
+    CameraIntrinsics, DetectConfig, Detector, PoseCorrespondence, Se3, TagBundle, TagFamily,
+    WirePose,
+};
+
+fn read_pgm_p5(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut idx = 0usize;
+    let mut tokens = Vec::new();
+    while tokens.len() < 4 {
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx < bytes.len() && bytes[idx] == b'#' {
+            while idx < bytes.len() && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            continue;
+        }
+        let start = idx;
+        while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if start == idx {
+            return Err("truncated PGM header".into());
+        }
+        tokens.push(std::str::from_utf8(&bytes[start..idx]).map_err(|_| "invalid PGM header")?);
+    }
+    if tokens[0] != "P5" {
+        return Err("expected binary P5 PGM".into());
+    }
+    let w: u32 = tokens[1].parse().map_err(|_| "bad PGM width")?;
+    let h: u32 = tokens[2].parse().map_err(|_| "bad PGM height")?;
+    let maxval: u32 = tokens[3].parse().map_err(|_| "bad PGM maxval")?;
+    if maxval != 255 {
+        return Err("PGM maxval must be 255".into());
+    }
+    if idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    let need = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or("PGM size overflow")?;
+    if bytes.len() - idx < need {
+        return Err("truncated PGM pixel data".into());
+    }
+    Ok((w, h, bytes[idx..idx + need].to_vec()))
+}
+
+fn cmd_detect(args: &[String]) -> Result<(), String> {
+    let mut input: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut synthetic = false;
+    let mut decimate = 2u8;
+    let mut tag_size_mm = 150.0_f32;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" => {
+                i += 1;
+                input = args.get(i).cloned();
+            }
+            "--output" => {
+                i += 1;
+                output = args.get(i).cloned();
+            }
+            "--synthetic" => synthetic = true,
+            "--decimate" => {
+                i += 1;
+                decimate = args
+                    .get(i)
+                    .ok_or("missing --decimate value")?
+                    .parse()
+                    .map_err(|_| "bad --decimate")?;
+            }
+            "--tag-size-mm" => {
+                i += 1;
+                tag_size_mm = args
+                    .get(i)
+                    .ok_or("missing --tag-size-mm value")?
+                    .parse()
+                    .map_err(|_| "bad --tag-size-mm")?;
+            }
+            other => return Err(format!("unknown detect arg: {other}")),
+        }
+        i += 1;
+    }
+
+    let (w, h, gray) = match (synthetic, input) {
+        (true, _) | (_, None) => {
+            let (w, h) = (1920u32, 1080u32);
+            let mut buf = vec![240u8; (w * h) as usize];
+            render_tag36h11(&mut buf, w, h, 0, [(w - 337) / 2, (h - 337) / 2], 337, 0)
+                .map_err(|e| e.to_string())?;
+            (w, h, buf)
+        }
+        (false, Some(path)) => {
+            let raw = fs::read(&path).map_err(|e| format!("read {path}: {e}"))?;
+            read_pgm_p5(&raw)?
+        }
+    };
+
+    let mut det = Detector::new(DetectConfig {
+        family: TagFamily::Tag36h11,
+        bits_corrected: 2,
+        decimate,
+        min_contrast: 5,
+    })
+    .map_err(|e| e.to_string())?;
+    let found = det.detect_gray(&gray, w, h).map_err(|e| e.to_string())?;
+
+    println!("detected {} tag(s) in {w}x{h}", found.len());
+    for t in &found {
+        println!(
+            "  id={} hamming={} margin={:.1} center=({:.2},{:.2})",
+            t.id,
+            t.hamming,
+            t.decision_margin,
+            t.center_px()[0],
+            t.center_px()[1]
+        );
+    }
+
+    if let Some(out_path) = output {
+        let intr = CameraIntrinsics {
+            fx: 1200.0,
+            fy: 1200.0,
+            cx: f64::from(w) * 0.5,
+            cy: f64::from(h) * 0.5,
+            width: w,
+            height: h,
+        };
+        let mut poses = Vec::with_capacity(found.len());
+        for d in &found {
+            let p = solve_planar_pose(&d.corners_px, f64::from(tag_size_mm) * 1e-3, &intr)
+                .map_err(|e| e.to_string())?;
+            poses.push(WirePose {
+                pose: p.pose,
+                reproj_rmse_px: p.reproj_rmse_px,
+                pose_error_ratio: p.pose_error_ratio,
+                ambiguous: p.ambiguous,
+            });
+        }
+        let bundle = TagBundle {
+            family: TagFamily::Tag36h11,
+            bits_corrected: 2,
+            image_width: w,
+            image_height: h,
+            timestamp_ns: 0,
+            tag_size_mm,
+            sorted_by_id: true,
+            detections: found,
+            poses: Some(poses),
+            covariances: None,
+            alignment: None,
+        };
+        let bytes = encode_tgp1(&bundle).map_err(|e| e.to_string())?;
+        fs::write(&out_path, &bytes).map_err(|e| format!("write {out_path}: {e}"))?;
+        println!("wrote {} bytes to {out_path}", bytes.len());
+    }
+    Ok(())
+}
+
+fn cmd_pose() -> Result<(), String> {
+    let intr = CameraIntrinsics {
+        fx: 1200.0,
+        fy: 1200.0,
+        cx: 960.0,
+        cy: 540.0,
+        width: 1920,
+        height: 1080,
+    };
+    let obj = tag_object_corners(0.15);
+    let r = so3_exp([0.2, -0.3, 0.15]);
+    let t = [0.1, -0.05, 1.8];
+    let mut corners = [[0.0_f32; 2]; 4];
+    for (i, &p) in obj.iter().enumerate() {
+        let pc = add3(mat3_mul_vec(&r, p), t);
+        corners[i] = [
+            (intr.fx * pc[0] / pc[2] + intr.cx) as f32,
+            (intr.fy * pc[1] / pc[2] + intr.cy) as f32,
+        ];
+    }
+    let est = solve_planar_pose(&corners, 0.15, &intr).map_err(|e| e.to_string())?;
+    println!(
+        "pose t=({:.4},{:.4},{:.4}) m q=({:.4},{:.4},{:.4},{:.4}) rmse={:.4} px ratio={:.2}",
+        est.pose.t_m[0],
+        est.pose.t_m[1],
+        est.pose.t_m[2],
+        est.pose.q_xyzw[0],
+        est.pose.q_xyzw[1],
+        est.pose.q_xyzw[2],
+        est.pose.q_xyzw[3],
+        est.reproj_rmse_px,
+        est.pose_error_ratio
+    );
+    Ok(())
+}
+
+fn cmd_align() -> Result<(), String> {
+    let r = so3_exp([0.04, -0.08, 0.2]);
+    let t = [0.3, -0.15, 0.5];
+    let pts = [
+        [0.0_f64, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 1.0, 0.2],
+        [-0.4, 0.7, 0.5],
+    ];
+    let mut corrs: Vec<PoseCorrespondence> = pts
+        .iter()
+        .map(|&p| {
+            let d = add3(mat3_mul_vec(&r, p), t);
+            PoseCorrespondence {
+                src_m: [p[0] as f32, p[1] as f32, p[2] as f32],
+                dst_m: [d[0] as f32, d[1] as f32, d[2] as f32],
+                weight: 1.0,
+            }
+        })
+        .collect();
+    corrs[5].dst_m[0] += 0.5;
+    let fit = align_se3_huber(&corrs, &Se3::default(), &AlignConfig::default())
+        .map_err(|e| e.to_string())?;
+    println!(
+        "align rank={} inliers={} outliers={} rms={:.2} mm t=({:.4},{:.4},{:.4}) m",
+        fit.rank,
+        fit.inlier_count,
+        fit.outliers.len(),
+        fit.rms_mm,
+        fit.transform.t_m[0],
+        fit.transform.t_m[1],
+        fit.transform.t_m[2]
+    );
+    Ok(())
+}
+
+fn cmd_verify(args: &[String]) -> Result<(), String> {
+    let path = args
+        .first()
+        .ok_or("usage: sub-tagpose verify <file.tgp1>")?;
+    let bytes = fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+    let bundle = decode_tgp1(&bytes).map_err(|e| e.to_string())?;
+    println!(
+        "valid TGP1: {}x{} tags={} poses={} cov={} align={}",
+        bundle.image_width,
+        bundle.image_height,
+        bundle.detections.len(),
+        bundle.poses.is_some(),
+        bundle.covariances.is_some(),
+        bundle.alignment.is_some()
+    );
+    Ok(())
+}
+
+fn cmd_bench() -> Result<(), String> {
+    let (w, h) = (1920u32, 1080u32);
+    let mut buf = vec![240u8; (w * h) as usize];
+    render_tag36h11(&mut buf, w, h, 0, [(w - 337) / 2, (h - 337) / 2], 337, 0)
+        .map_err(|e| e.to_string())?;
+    let mut det = Detector::new(DetectConfig::default()).map_err(|e| e.to_string())?;
+
+    let frames = 10u32;
+    let t0 = Instant::now();
+    let mut total_tags = 0usize;
+    for _ in 0..frames {
+        let found = det.detect_gray(&buf, w, h).map_err(|e| e.to_string())?;
+        total_tags += found.len();
+    }
+    let dt = t0.elapsed().as_secs_f64() * 1e3 / f64::from(frames);
+    println!("bench detect 1920x1080 (decimate=2, 337px): {dt:.2} ms/frame (tags={total_tags})");
+
+    let intr = CameraIntrinsics {
+        fx: 1200.0,
+        fy: 1200.0,
+        cx: 960.0,
+        cy: 540.0,
+        width: w,
+        height: h,
+    };
+    let obj = tag_object_corners(0.15);
+    let r = so3_exp([0.15, -0.25, 0.35]);
+    let t = [0.2, -0.1, 1.9];
+    let mut corners = [[0.0_f32; 2]; 4];
+    for (i, &p) in obj.iter().enumerate() {
+        let pc = add3(mat3_mul_vec(&r, p), t);
+        corners[i] = [
+            (intr.fx * pc[0] / pc[2] + intr.cx) as f32,
+            (intr.fy * pc[1] / pc[2] + intr.cy) as f32,
+        ];
+    }
+    let iters = 1_000u32;
+    let t1 = Instant::now();
+    let mut rmse_acc = 0.0_f64;
+    for _ in 0..iters {
+        let est = solve_planar_pose(&corners, 0.15, &intr).map_err(|e| e.to_string())?;
+        rmse_acc += f64::from(est.reproj_rmse_px);
+    }
+    let dt_pnp = t1.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+    println!(
+        "bench PnP-ProCay78: {dt_pnp:.2} us/tag (mean_rmse={:.4} px)",
+        rmse_acc / f64::from(iters)
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let res = match args.first().map(String::as_str) {
+        Some("detect") => cmd_detect(&args[1..]),
+        Some("pose") => cmd_pose(),
+        Some("align") => cmd_align(),
+        Some("verify") => cmd_verify(&args[1..]),
+        Some("bench") => cmd_bench(),
+        _ => {
+            eprintln!("usage: sub-tagpose <detect|pose|align|verify|bench> [options]");
+            return ExitCode::from(2);
+        }
+    };
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

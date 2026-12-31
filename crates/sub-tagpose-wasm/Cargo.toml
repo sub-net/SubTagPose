@@ -1,0 +1,23 @@
+[package]
+name = "sub-tagpose-wasm"
+description = "Pure-Rust WebAssembly (wasm-bindgen) bindings for SubTagPose"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["apriltag", "pnp", "pose", "wasm", "webassembly"]
+categories = ["computer-vision", "wasm", "algorithms"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+simd = ["sub-tagpose-core/simd"]
+
+[dependencies]
+sub-tagpose-core = { path = "../sub-tagpose-core", default-features = false }
+wasm-bindgen = "0.2"

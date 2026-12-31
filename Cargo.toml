@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sub-tagpose-core",
+    "crates/sub-tagpose-cli",
+    "crates/sub-tagpose-ffi",
+    "crates/sub-tagpose-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license-file = "LICENSE"
+repository = "https://git.exil.es/algo/SubTagPose"
+authors = ["Sub-Net e.U. <info@sub-net.at>", "SubTagPose contributors"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# CLI-only PGO profile: fat LTO + panic=abort. Do not use for `sub-tagpose-ffi`,
+# which relies on `std::panic::catch_unwind` across C99 FFI boundaries.
+[profile.release-pgo]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
