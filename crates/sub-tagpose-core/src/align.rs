@@ -272,16 +272,21 @@ pub fn align_se3_huber(
     {
         return Err(AlignError::InvalidSample);
     }
-    let delta = f64::from(cfg.huber_delta_m);
-    let wt = 1.0 / (f64::from(cfg.prior_sigma_m) * f64::from(cfg.prior_sigma_m));
-    let wr = 1.0 / (f64::from(cfg.prior_sigma_rad) * f64::from(cfg.prior_sigma_rad));
-
-    let r_rough = orthonormalize_so3(&mat3_from_quat([
+    let q = [
         f64::from(rough.q_xyzw[0]),
         f64::from(rough.q_xyzw[1]),
         f64::from(rough.q_xyzw[2]),
         f64::from(rough.q_xyzw[3]),
-    ]));
+    ];
+    let q_norm_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if !q_norm_sq.is_finite() || q_norm_sq <= 1e-12 {
+        return Err(AlignError::InvalidSample);
+    }
+    let delta = f64::from(cfg.huber_delta_m);
+    let wt = 1.0 / (f64::from(cfg.prior_sigma_m) * f64::from(cfg.prior_sigma_m));
+    let wr = 1.0 / (f64::from(cfg.prior_sigma_rad) * f64::from(cfg.prior_sigma_rad));
+
+    let r_rough = orthonormalize_so3(&mat3_from_quat(q));
     let t_rough = [
         f64::from(rough.t_m[0]),
         f64::from(rough.t_m[1]),

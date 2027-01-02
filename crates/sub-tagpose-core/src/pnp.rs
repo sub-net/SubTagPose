@@ -493,6 +493,8 @@ fn refine_procay78(
 pub const MAX_LIE_PARTICLES: usize = 256;
 /// Maximum flow steps accepted by [`sample_lie_flow_pnp`].
 pub const MAX_LIE_STEPS: usize = 64;
+/// Maximum integration step size accepted by [`sample_lie_flow_pnp`].
+pub const MAX_LIE_STEP_SIZE: f64 = 1.0;
 
 fn validate_lie_flow(cfg: &LieFlowConfig) -> Result<(), TagError> {
     if cfg.particle_count > MAX_LIE_PARTICLES || cfg.steps > MAX_LIE_STEPS {
@@ -500,6 +502,7 @@ fn validate_lie_flow(cfg: &LieFlowConfig) -> Result<(), TagError> {
     }
     if !cfg.step_size.is_finite()
         || cfg.step_size <= 0.0
+        || cfg.step_size > MAX_LIE_STEP_SIZE
         || !cfg.damping.is_finite()
         || cfg.damping < 0.0
         || !cfg.pixel_sigma.is_finite()

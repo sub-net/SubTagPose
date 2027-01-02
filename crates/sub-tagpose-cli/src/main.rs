@@ -1,17 +1,80 @@
 //! `sub-tagpose` CLI: `detect`, `pose`, `align`, `verify`, `bench`.
 
 use std::env;
+use std::ffi::OsString;
 use std::fs;
+use std::io::{Read, Write};
+use std::path::Path;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use sub_tagpose_core::detector::render_tag36h11;
 use sub_tagpose_core::linalg::{add3, mat3_mul_vec, so3_exp};
 use sub_tagpose_core::{
     align_se3_huber, crc32c, decode_tgp1, encode_tgp1, simd_backend_name, solve_planar_pose,
     tag_object_corners, AlignConfig, CameraIntrinsics, DetectConfig, Detector, PoseCorrespondence,
-    Se3, TagBundle, TagFamily, WirePose,
+    Se3, TagBundle, TagFamily, WirePose, MAX_PAYLOAD_BYTES, TGP1_HEADER_SIZE,
 };
+
+const MAX_PGM_INPUT_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_bounded(path: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let max_read = (limit as u64).saturating_add(1);
+    fs::File::open(path)
+        .and_then(|f| f.take(max_read).read_to_end(&mut bytes))
+        .map_err(|e| format!("read {path}: {e}"))?;
+    if bytes.len() > limit {
+        return Err(format!("input too large (exceeds {limit} bytes)"));
+    }
+    Ok(bytes)
+}
+
+fn write_atomic(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let dest = Path::new(path);
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = dest
+        .file_name()
+        .ok_or_else(|| format!("invalid output path: {path}"))?;
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut tmp_path = None;
+    let mut file = None;
+    for attempt in 0..16u32 {
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(".{pid}.{nanos}.{attempt}.tmp"));
+        let candidate = parent.join(tmp_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = Some(candidate);
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temp file for {path}: {e}")),
+        }
+    }
+    let tmp = tmp_path.ok_or_else(|| format!("could not create unique temp file for {path}"))?;
+    let mut f = file.ok_or_else(|| format!("could not open temp file for {path}"))?;
+    let io_res = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = io_res.and_then(|()| fs::rename(&tmp, dest)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {path}: {e}"));
+    }
+    Ok(())
+}
 
 fn read_pgm_p5(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let mut idx = 0usize;
@@ -145,7 +208,7 @@ fn cmd_detect(args: &[String]) -> Result<(), String> {
             (w, h, buf)
         }
         (false, Some(path)) => {
-            let raw = fs::read(&path).map_err(|e| format!("read {path}: {e}"))?;
+            let raw = read_bounded(&path, MAX_PGM_INPUT_BYTES)?;
             read_pgm_p5(&raw)?
         }
     };
@@ -224,7 +287,7 @@ fn cmd_detect(args: &[String]) -> Result<(), String> {
             alignment: None,
         };
         let bytes = encode_tgp1(&bundle).map_err(|e| e.to_string())?;
-        fs::write(&out_path, &bytes).map_err(|e| format!("write {out_path}: {e}"))?;
+        write_atomic(&out_path, &bytes)?;
         println!("wrote {} bytes to {out_path}", bytes.len());
     }
     Ok(())
@@ -308,7 +371,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let path = args
         .first()
         .ok_or("usage: sub-tagpose verify <file.tgp1>")?;
-    let bytes = fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+    let bytes = read_bounded(path, TGP1_HEADER_SIZE + MAX_PAYLOAD_BYTES)?;
     let bundle = decode_tgp1(&bytes).map_err(|e| e.to_string())?;
     println!(
         "valid TGP1: {}x{} tags={} poses={} cov={} align={}",

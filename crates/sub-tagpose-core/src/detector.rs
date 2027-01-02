@@ -1092,16 +1092,18 @@ pub fn render_tag36h11(
         }
     }
 
-    let margin = (black_side_px / 8).max(2);
-    let x0 = top_left_px[0] as isize;
-    let y0 = top_left_px[1] as isize;
-    let side = black_side_px as isize;
+    let margin = i64::from((black_side_px / 8).max(2));
+    let x0 = i64::from(top_left_px[0]);
+    let y0 = i64::from(top_left_px[1]);
+    let side = i64::from(black_side_px);
+    let wi = w as i64;
+    let hi = h as i64;
 
     // White quiet zone around the black square.
-    let wx0 = (x0 - margin as isize).max(0) as usize;
-    let wy0 = (y0 - margin as isize).max(0) as usize;
-    let wx1 = (x0 + side + margin as isize).min(w as isize) as usize;
-    let wy1 = (y0 + side + margin as isize).min(h as isize) as usize;
+    let wx0 = (x0 - margin).clamp(0, wi) as usize;
+    let wy0 = (y0 - margin).clamp(0, hi) as usize;
+    let wx1 = (x0 + side + margin).clamp(0, wi) as usize;
+    let wy1 = (y0 + side + margin).clamp(0, hi) as usize;
     for y in wy0..wy1 {
         for x in wx0..wx1 {
             canvas[y * w + x] = 255;
@@ -1109,14 +1111,14 @@ pub fn render_tag36h11(
     }
 
     for py in 0..black_side_px {
-        let gy = y0 + py as isize;
-        if gy < 0 || gy >= h as isize {
+        let gy = y0 + i64::from(py);
+        if gy < 0 || gy >= hi {
             continue;
         }
         let cy = ((py as usize) * 8) / (black_side_px as usize);
         for px in 0..black_side_px {
-            let gx = x0 + px as isize;
-            if gx < 0 || gx >= w as isize {
+            let gx = x0 + i64::from(px);
+            if gx < 0 || gx >= wi {
                 continue;
             }
             let cx = ((px as usize) * 8) / (black_side_px as usize);
